@@ -25,8 +25,11 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
 
-    # 有效期（秒）：会话 8h、一次性登录票据 90s、表单令牌 10min
-    session_lifetime: int = Field(default=28_800, ge=300, le=604_800)
+    # 本应用自身会话（秒）：用户 30 天 + 滑动续期，支撑外部应用长期自动认证；
+    # 管理员 8 小时短会话。两类账号完全独立，管理员会话不参与外部认证。
+    user_session_lifetime: int = Field(default=2_592_000, ge=300, le=7_776_000)
+    admin_session_lifetime: int = Field(default=28_800, ge=300, le=604_800)
+    # 一次性登录票据 90s、表单令牌 10min
     ticket_lifetime: int = Field(default=90, ge=10, le=600)
     form_token_lifetime: int = Field(default=600, ge=30, le=1800)
 
@@ -39,6 +42,10 @@ class Settings(BaseSettings):
     apply_rate_window: int = Field(default=3600, ge=60, le=86_400)
 
     redis_namespace: str = "auth"
+
+    def lifetime_for(self, kind: Literal["user", "admin"]) -> int:
+        """按账号类型返回会话有效期，供 Redis TTL 与 Cookie ``max_age`` 共用。"""
+        return self.user_session_lifetime if kind == "user" else self.admin_session_lifetime
 
     @model_validator(mode="after")
     def validate_production(self) -> Self:

@@ -78,12 +78,22 @@ class SessionStore:
 
     # ── 会话 ──────────────────────────────────────────────────────────────
     async def create_session(self, kind: AccountKind, payload: dict[str, Any]) -> str:
-        return await self._put("sso", kind, payload=payload, ttl=self.settings.session_lifetime)
+        return await self._put("sso", kind, payload=payload, ttl=self.settings.lifetime_for(kind))
 
     async def get_session(self, kind: AccountKind, sid: str) -> dict[str, Any] | None:
         if not sid:
             return None
         return _decode(await self.redis.get(self._key("sso", kind, sid)))
+
+    async def touch_session(self, kind: AccountKind, sid: str) -> bool:
+        """滑动续期：仅当会话仍存在时把 TTL 重置为完整有效期。
+
+        返回 False 表示会话已失效，调用方应视为未登录；避免给已过期的
+        key 重新续命，也避免登出后被并发请求复活会话。
+        """
+        if not sid:
+            return False
+        return bool(await self.redis.expire(self._key("sso", kind, sid), self.settings.lifetime_for(kind)))
 
     async def destroy_session(self, kind: AccountKind, sid: str) -> None:
         if sid:

@@ -38,6 +38,23 @@ def safe_continue(value: str) -> str:
     return "/"
 
 
+def set_session_cookie(response: Response, settings: Settings, kind: AccountKind, sid: str) -> None:
+    """写入本应用自身的持久会话 Cookie，使浏览器有效期与服务端 TTL 对齐。
+
+    抽成模块级函数供登录流程与滑动续期中间件共用：两处若 path / secure /
+    samesite 不一致，会出现 Cookie 相互覆盖或管理员 Cookie 发不到后台。
+    """
+    response.set_cookie(
+        key=settings.user_cookie_name if kind == "user" else settings.admin_cookie_name,
+        value=sid,
+        max_age=settings.lifetime_for(kind),
+        path="/" if kind == "user" else settings.admin_cookie_path,
+        httponly=True,
+        secure=settings.cookie_secure,
+        samesite=settings.cookie_samesite,
+    )
+
+
 class IdentityService:
     """组合账号仓储与 Redis 会话，提供登录、登出与当前主体解析。"""
 
@@ -92,6 +109,12 @@ class IdentityService:
         account = await self._account_by_id(kind, account_id)
         if account is None or not account.is_active or account.username != data.get("username"):
             return None
+        # 每次成功解析都把 TTL 重置为完整有效期：用户持续使用（含外部应用
+        # 跳转签票）就一直保持登录，长期不活跃才需要重新认证。登记到
+        # request.state，由中间件在响应上同步重设 Cookie 的 max_age。
+        if not await self.sessions.touch_session(kind, sid):
+            return None
+        request.state.session_touch = (kind, sid)
         return Actor(
             id=account.id,
             username=account.username,
@@ -100,15 +123,7 @@ class IdentityService:
         )
 
     def set_cookie(self, response: Response, kind: AccountKind, sid: str) -> None:
-        response.set_cookie(
-            key=self.cookie_name(kind),
-            value=sid,
-            max_age=self.settings.session_lifetime,
-            path="/" if kind == "user" else self.settings.admin_cookie_path,
-            httponly=True,
-            secure=self.settings.cookie_secure,
-            samesite=self.settings.cookie_samesite,
-        )
+        set_session_cookie(response, self.settings, kind, sid)
 
     def clear_cookie(self, response: Response, kind: AccountKind) -> None:
         response.delete_cookie(
@@ -123,3 +138,5 @@ class IdentityService:
         sid = request.cookies.get(self.cookie_name(kind), "")
         await self.sessions.destroy_session(kind, sid)
         self.clear_cookie(response, kind)
+        # 阻止滑动续期中间件把 Cookie 写回登出响应，否则长期会话会当场复活。
+        request.state.session_touch = None

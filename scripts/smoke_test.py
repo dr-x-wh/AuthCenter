@@ -219,6 +219,34 @@ def check(name: str, ok: bool, detail: str = "") -> None:
     print(f"{'PASS' if ok else 'FAIL'} [{CHECKS:03d}] {name}" + (f" — {detail}" if detail and not ok else ""))
 
 
+def _session_key(client: Client, kind: str = "user") -> str:
+    """从 CookieJar 取出会话 id，拼出对应的 Redis key。"""
+    name = "AUTH_USER_SID" if kind == "user" else "AUTH_ADMIN_SID"
+    namespace = _env().get("REDIS_NAMESPACE", "auth")
+    for cookie in client.jar:
+        if cookie.name == name:
+            return f"{namespace}:sso:{kind}:{cookie.value}"
+    return ""
+
+
+def _redis_session(key: str, *, action: str = "ttl", value: int = 0) -> int:
+    """对会话 key 执行 ttl / expire / exists，用于验证长期会话与滑动续期。"""
+    env = _env()
+
+    async def run() -> int:
+        redis = aioredis.Redis.from_url(env["REDIS_URL"], decode_responses=True)
+        if action == "ttl":
+            result = await redis.ttl(key)
+        elif action == "expire":
+            result = await redis.expire(key, value)
+        else:
+            result = await redis.exists(key)
+        await redis.aclose()
+        return int(result)
+
+    return asyncio.run(run())
+
+
 def hidden(page: str, name: str) -> str:
     match = re.search(rf'name="{re.escape(name)}" value="([^"]*)"', page)
     return html_lib.unescape(match.group(1)) if match else ""
@@ -694,9 +722,43 @@ def main() -> None:
             break
     check("匿名申请 IP 限流生效", rate_limited)
 
-    # ── 13. 用户退出与会话清理 ───────────────────────────────────────────
+    # ── 13. 本应用长期会话与滑动续期（外部应用长期自动认证的依据） ────────
+    user_key = _session_key(user)
+    ttl_before = _redis_session(user_key)
+    check("用户长期会话 TTL 为 30 天", 2_591_000 <= ttl_before <= 2_592_000, f"ttl={ttl_before}")
+    _redis_session(user_key, action="expire", value=60)
+    check("人为缩短 TTL 以验证续期", _redis_session(user_key) <= 60)
+    refreshed = user.call(f"{BASE}/")
+    ttl_after = _redis_session(user_key)
+    check("有效访问触发会话滑动续期", ttl_after >= 2_591_000, f"ttl={ttl_after}")
+    refreshed_cookie = refreshed.header("Set-Cookie")
+    check(
+        "续期响应同步重设持久 Cookie",
+        "AUTH_USER_SID" in refreshed_cookie and "Max-Age=2592000" in refreshed_cookie,
+        refreshed_cookie,
+    )
+    admin_cookie = second_login.header("Set-Cookie")
+    check(
+        "管理员会话独立且仅 8 小时",
+        "AUTH_ADMIN_SID" in admin_cookie and "Max-Age=28800" in admin_cookie,
+        admin_cookie,
+    )
+    check(
+        "外部认证层不提供会话 / 登出类端点",
+        not any(path.startswith("/sso") and any(w in path for w in ("session", "logout", "token")) for path in paths),
+        str([path for path in paths if path.startswith("/sso")]),
+    )
+
+    # ── 14. 用户退出与会话彻底清理 ───────────────────────────────────────
     out = user.call(f"{BASE}/logout")
     check("用户退出登录", out.status == 303 and "用户登录" in user.call(f"{BASE}/").text)
+    check("退出登录彻底销毁长期会话", _redis_session(user_key, action="exists") == 0)
+    logout_cookie = out.header("Set-Cookie")
+    check(
+        "退出响应清除 Cookie 且未写回长期 Cookie",
+        "AUTH_USER_SID=" in logout_cookie and "Max-Age=2592000" not in logout_cookie,
+        logout_cookie,
+    )
     check("退出后应用跳转要求重新登录", user.call(make_authorize(client_id)[0]).header("Location").startswith("/login"))
 
     print(f"\n=== {CHECKS - len(FAILED)}/{CHECKS} 通过 ===")
