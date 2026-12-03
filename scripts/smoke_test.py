@@ -4,8 +4,8 @@
 
 覆盖：数据库约束分层（主键/非空/默认值/唯一落库、无外键/触发器/CHECK）、
 首次设置向导并发唯一、用户/管理员完全隔离、应用层字段校验、
-应用接入申请与审核、用户授权申请与审核、OAuth 2.0 授权码 + PKCE 两条登录路径、
-令牌与身份查询、授权撤销即时生效、匿名限流、端点精简。
+应用接入申请与审核、用户授权申请与审核、自定义统一登录协议两条登录路径、
+挑战码与登录票据一次性、验票取身份、授权撤销即时生效、匿名限流、端点精简。
 
 运行：``uv run --env-file .env python scripts/smoke_test.py``
 脚本启动时会清空开发库业务表与 Redis 状态，因此可重复运行、断言数稳定。
@@ -246,40 +246,36 @@ def b64url(raw: bytes) -> str:
 
 
 def make_authorize(client_id: str, **overrides: str) -> tuple[str, str]:
-    verifier = secrets.token_urlsafe(50)
+    proof = secrets.token_urlsafe(50)
     params = {
         "client_id": client_id,
         "redirect_uri": REDIRECT,
-        "response_type": "code",
         "state": "state-alpha",
-        "scope": "openid profile email",
-        "code_challenge": b64url(hashlib.sha256(verifier.encode("ascii")).digest()),
-        "code_challenge_method": "S256",
+        "challenge": b64url(hashlib.sha256(proof.encode("ascii")).digest()),
     }
     params.update(overrides)
-    return f"{BASE}/oauth/authorize?{urllib.parse.urlencode(params)}", verifier
+    return f"{BASE}/sso/authorize?{urllib.parse.urlencode(params)}", proof
 
 
-def issue_code(client: Client, client_id: str) -> tuple[str, str]:
-    url, verifier = make_authorize(client_id)
+def issue_ticket(client: Client, client_id: str) -> tuple[str, str]:
+    url, proof = make_authorize(client_id)
     result = client.call(url)
     location = result.header("Location")
     if result.status != 302 or not location.startswith(REDIRECT):
-        return "", verifier
-    code = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query).get("code", [""])[0]
-    return code, verifier
+        return "", proof
+    ticket = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query).get("ticket", [""])[0]
+    return ticket, proof
 
 
-def exchange(code: str, client_id: str, verifier: str, **overrides: str) -> Result:
+def verify(ticket: str, client_id: str, proof: str, **overrides: str) -> Result:
     payload = {
-        "grant_type": "authorization_code",
-        "code": code,
+        "ticket": ticket,
         "client_id": client_id,
         "redirect_uri": REDIRECT,
-        "code_verifier": verifier,
+        "proof": proof,
     }
     payload.update(overrides)
-    return Client().call(f"{BASE}/oauth/token", data=payload)
+    return Client().call(f"{BASE}/sso/verify", data=payload)
 
 
 def apply_payload(lt: str, name: str = "演示应用") -> dict[str, str]:
@@ -308,12 +304,27 @@ def main() -> None:
     check("设置向导页面可访问", "设置初始管理员" in anon.call(f"{BASE}/admin/setup").text)
     check("注册页可访问", "注册用户账号" in anon.call(f"{BASE}/register").text)
     check("接入申请表可访问", "应用接入申请" in anon.call(f"{BASE}/apply").text)
-    for gone in ("/cas/login", "/cas/p3/serviceValidate", "/api/v1/admin/users", "/oauth/introspect"):
+    for gone in (
+        "/cas/login",
+        "/cas/p3/serviceValidate",
+        "/api/v1/admin/users",
+        "/oauth/authorize",
+        "/oauth/token",
+        "/oauth/introspect",
+        "/oauth/revoke",
+        "/sso/token",
+        "/sso/identity",
+        "/sso/introspect",
+    ):
         check(f"多余端点 {gone} 已移除", anon.call(BASE + gone).status == 404)
     paths = json.loads(anon.call(f"{BASE}/openapi.json").text)["paths"]
-    oauth_paths = [path for path in paths if path.startswith("/oauth")]
-    check("对外协议端点仅 3 个", len(oauth_paths) == 3, str(oauth_paths))
-    check("无 CAS / 管理 REST 端点", not any("cas" in path or path.startswith("/api/") for path in paths))
+    sso_paths = [path for path in paths if path.startswith("/sso")]
+    check("对外协议端点仅 2 个", len(sso_paths) == 2, str(sso_paths))
+    check("端点总数为 18", len(paths) == 18, f"count={len(paths)}")
+    check(
+        "无 CAS / 管理 REST / 旧协议端点",
+        not any("cas" in path or path.startswith(("/api/", "/oauth")) for path in paths),
+    )
 
     # ── 2. 首次设置向导（并发唯一） ──────────────────────────────────────
     c1, c2 = Client(), Client()
@@ -497,7 +508,7 @@ def main() -> None:
     # ── 6. 未授权时阻断 + 用户申请授权 ───────────────────────────────────
     auth_url, _ = make_authorize(client_id)
     denied = user.call(auth_url)
-    check("未授权用户无法换取授权码", denied.status == 403 and "尚未获得该应用授权" in denied.text)
+    check("未授权用户无法取得登录票据", denied.status == 403 and "尚未获得该应用授权" in denied.text)
     user_csrf = hidden(home.text, "csrf")
     client_pk = client_pk_match.group(1) if client_pk_match else "0"
     asked = user.call(
@@ -532,22 +543,23 @@ def main() -> None:
 
     # ── 8. 路径 A：应用跳转 → 本系统登录 → 跳回应用 ──────────────────────
     for label, overrides, expected in (
-        ("缺 PKCE", {"code_challenge": "", "code_challenge_method": ""}, "invalid_request"),
-        ("回调地址不匹配", {"redirect_uri": "http://evil.example.com/cb"}, "invalid_request"),
-        ("未知应用", {"client_id": "ac_unknown"}, "invalid_client"),
-        ("不支持的响应类型", {"response_type": "token"}, "unsupported_response_type"),
+        ("缺挑战码", {"challenge": ""}, "invalid_parameters"),
+        ("挑战码格式错误", {"challenge": "not-a-digest"}, "invalid_parameters"),
+        ("回调地址不匹配", {"redirect_uri": "http://evil.example.com/cb"}, "redirect_uri_mismatch"),
+        ("未知应用", {"client_id": "ac_unknown"}, "client_unavailable"),
+        ("缺少 client_id", {"client_id": ""}, "missing_parameters"),
     ):
         bad_url, _ = make_authorize(**{"client_id": client_id, **overrides})
         bad = anon.call(bad_url)
         check(f"authorize 拒绝：{label}", bad.status == 400 and bad.json().get("error") == expected, bad.text[:120])
 
     fresh = Client()
-    auth_url, verifier = make_authorize(client_id)
+    auth_url, _ = make_authorize(client_id)
     step1 = fresh.call(auth_url)
     check("未登录时授权端点跳转登录页", step1.status == 302 and "/login?continue=" in step1.header("Location"))
     login_page = fresh.call(BASE + step1.header("Location"))
     check(
-        "登录页携带授权续跳参数", login_page.status == 200 and "/oauth/authorize" in hidden(login_page.text, "continue")
+        "登录页携带授权续跳参数", login_page.status == 200 and "/sso/authorize" in hidden(login_page.text, "continue")
     )
     continue_url = hidden(login_page.text, "continue")
     step2 = fresh.call(
@@ -559,68 +571,67 @@ def main() -> None:
             "continue": continue_url,
         },
     )
-    check("登录后回到授权端点", step2.status == 303 and "/oauth/authorize" in step2.header("Location"))
+    check("登录后回到授权端点", step2.status == 303 and "/sso/authorize" in step2.header("Location"))
     step3 = fresh.call(BASE + step2.header("Location"))
     location = step3.header("Location")
-    code_a = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query).get("code", [""])[0]
-    check("跳回应用回调并附带授权码", step3.status == 302 and location.startswith(REDIRECT) and bool(code_a), location)
+    ticket_a = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query).get("ticket", [""])[0]
+    check(
+        "跳回应用回调并附带登录票据",
+        step3.status == 302 and location.startswith(REDIRECT) and bool(ticket_a),
+        location,
+    )
     check("state 原样回传", "state-alpha" in location)
 
-    wrong_verifier = exchange(code_a, client_id, "x" * 50)
+    missing_verify = Client().call(f"{BASE}/sso/verify", data={"ticket": ticket_a})
+    check("验票缺少参数被拒绝", missing_verify.status == 400 and missing_verify.json()["error"] == "missing_parameters")
+    bad_proof_ticket, _ = issue_ticket(user, client_id)
+    wrong_proof = verify(bad_proof_ticket, client_id, "x" * 50)
+    check("挑战码证明错误被拒绝", wrong_proof.status == 400 and wrong_proof.json()["error"] == "proof_mismatch")
+    replay_ticket, replay_proof = issue_ticket(user, client_id)
+    verified = verify(replay_ticket, client_id, replay_proof)
+    identity = verified.json().get("user", {})
     check(
-        "PKCE verifier 错误被拒绝", wrong_verifier.status == 400 and wrong_verifier.json()["error"] == "invalid_grant"
+        "验票成功并返回当前登录用户身份",
+        verified.status == 200 and identity.get("username") == USER_NAME,
+        verified.text[:160],
     )
-    replay = exchange(code_a, client_id, verifier)
-    check("授权码一次性", replay.status == 400 and replay.json()["error"] == "invalid_grant")
-    code_b, verifier_b = issue_code(user, client_id)
-    wrong_redirect = exchange(code_b, client_id, verifier_b, redirect_uri="http://evil.example.com/cb")
     check(
-        "令牌端点校验 redirect_uri", wrong_redirect.status == 400 and wrong_redirect.json()["error"] == "invalid_grant"
+        "身份包含显示名与邮箱",
+        identity.get("display_name") == "爱丽丝" and identity.get("email") == "alice@example.com",
     )
-    code_c, verifier_c = issue_code(user, client_id)
-    token_result = exchange(code_c, client_id, verifier_c)
-    token_body = token_result.json()
+    replay = verify(replay_ticket, client_id, replay_proof)
+    check("登录票据一次性", replay.status == 400 and replay.json()["error"] == "ticket_invalid")
+    invalid = verify("not-a-ticket", client_id, replay_proof)
+    check("无效票据被拒绝", invalid.status == 400 and invalid.json()["error"] == "ticket_invalid")
+    redirect_ticket, redirect_proof = issue_ticket(user, client_id)
+    wrong_redirect = verify(redirect_ticket, client_id, redirect_proof, redirect_uri="http://evil.example.com/cb")
     check(
-        "授权码兑换 Bearer 访问令牌",
-        token_result.status == 200
-        and token_body.get("token_type") == "Bearer"
-        and bool(token_body.get("access_token"))
-        and token_body.get("expires_in", 0) > 0,
-        token_result.text[:160],
+        "验票校验 redirect_uri",
+        wrong_redirect.status == 400 and wrong_redirect.json()["error"] == "redirect_uri_mismatch",
     )
-    access_token = token_body.get("access_token", "")
-    info = Client().call(f"{BASE}/oauth/userinfo", headers={"Authorization": f"Bearer {access_token}"})
-    claims = info.json()
+    unknown_ticket, unknown_proof = issue_ticket(user, client_id)
+    unknown_client = verify(unknown_ticket, "ac_unknown", unknown_proof)
     check(
-        "userinfo 返回登录用户身份",
-        info.status == 200 and claims.get("username") == USER_NAME and claims.get("email") == "alice@example.com",
-        info.text[:160],
+        "验票校验应用接入状态",
+        unknown_client.status == 400 and unknown_client.json()["error"] == "client_unavailable",
     )
-    no_auth = Client().call(f"{BASE}/oauth/userinfo")
-    check("userinfo 缺少令牌返回 401", no_auth.status == 401 and no_auth.json()["error"] == "invalid_token")
-    bad_auth = Client().call(f"{BASE}/oauth/userinfo", headers={"Authorization": "Bearer not-a-token"})
-    check("无效令牌返回 401", bad_auth.status == 401 and bad_auth.json()["error"] == "invalid_token")
 
     # ── 9. 路径 B：已登录用户从应用跳转后直接登录 ────────────────────────
     direct = user.call(make_authorize(client_id)[0])
     direct_location = direct.header("Location")
-    direct_code = urllib.parse.parse_qs(urllib.parse.urlsplit(direct_location).query).get("code", [""])[0]
+    direct_ticket = urllib.parse.parse_qs(urllib.parse.urlsplit(direct_location).query).get("ticket", [""])[0]
     check(
         "已登录用户免密直通（不经过登录页）",
-        direct.status == 302 and direct_location.startswith(REDIRECT) and bool(direct_code),
+        direct.status == 302 and direct_location.startswith(REDIRECT) and bool(direct_ticket),
         direct_location,
     )
-    check("直通路径签发新授权码", bool(direct_code) and direct_code != code_c)
-    sso_code, sso_verifier = issue_code(user, client_id)
-    sso_token = exchange(sso_code, client_id, sso_verifier)
-    check("直通路径可兑换令牌", sso_token.status == 200 and bool(sso_token.json().get("access_token")))
-    sso_info = Client().call(
-        f"{BASE}/oauth/userinfo",
-        headers={"Authorization": f"Bearer {sso_token.json().get('access_token', '')}"},
-    )
-    check("直通路径身份与门户一致", sso_info.status == 200 and sso_info.json().get("username") == USER_NAME)
+    check("直通路径签发新票据", bool(direct_ticket) and direct_ticket != replay_ticket)
+    sso_ticket, sso_proof = issue_ticket(user, client_id)
+    sso_result = verify(sso_ticket, client_id, sso_proof)
+    check("直通路径可验票取身份", sso_result.status == 200 and sso_result.json()["user"]["username"] == USER_NAME)
 
     # ── 10. 授权撤销与停用即时生效 ───────────────────────────────────────
+    pre_ticket, pre_proof = issue_ticket(user, client_id)
     page = admin.call(f"{BASE}/admin")
     admin_csrf = hidden(page.text, "csrf")
     revoke_id = form_id(page.text, "revoke_grant")
@@ -630,9 +641,9 @@ def main() -> None:
     )
     check("管理员撤销授权", revoked.status == 303 and "授权申请已处理" in notice(revoked))
     after_revoke = user.call(make_authorize(client_id)[0])
-    check("撤销后无法再签发授权码", after_revoke.status == 403)
-    stale = Client().call(f"{BASE}/oauth/userinfo", headers={"Authorization": f"Bearer {access_token}"})
-    check("撤销后已发令牌立即失效", stale.status == 401)
+    check("撤销后无法再签发登录票据", after_revoke.status == 403)
+    stale = verify(pre_ticket, client_id, pre_proof)
+    check("撤销后未核验票据立即失效", stale.status == 400 and stale.json()["error"] == "grant_revoked")
     page = admin.call(f"{BASE}/admin")
     admin_csrf = hidden(page.text, "csrf")
     toggle_id = ""
@@ -648,7 +659,7 @@ def main() -> None:
     )
     check("管理员停用应用", disabled.status == 303 and "状态已更新" in notice(disabled))
     disabled_auth = user.call(make_authorize(client_id)[0])
-    check("停用应用拒绝授权", disabled_auth.status == 400 and disabled_auth.json()["error"] == "invalid_client")
+    check("停用应用拒绝登录", disabled_auth.status == 400 and disabled_auth.json()["error"] == "client_unavailable")
     admin.call(f"{BASE}/admin/toggle", data={"csrf": admin_csrf, "id": toggle_id, "action": "toggle_client"})
     check("恢复启用后应用重新可用", user.call(make_authorize(client_id)[0]).status in {302, 403})
 

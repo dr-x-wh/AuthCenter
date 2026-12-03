@@ -140,7 +140,7 @@ def render_message(title: str, message: str, *, actions: Sequence[tuple[str, str
         + f"<h1>{_esc(title)}</h1>"
         + f'<p class="sub">{_esc(message)}</p>'
         + buttons
-        + "<footer>OAuth 2.0 授权码 + PKCE · 统一身份认证</footer>"
+        + "<footer>统一身份认证 · 自定义单点登录规范</footer>"
     )
     return _shell(title, content)
 
@@ -156,7 +156,7 @@ def render_landing() -> str:
         + '<a class="btn" href="/apply">应用接入申请</a></div>'
         + '<div class="links"><a href="/apply/status">查询接入申请进度</a> · '
         + '<a href="/admin">管理员入口</a></div>'
-        + "<footer>OAuth 2.0 授权码 + PKCE · 用户与管理员账号完全独立</footer>"
+        + "<footer>统一身份认证 · 用户与管理员账号完全独立</footer>"
     )
     return _shell("首页", content)
 
@@ -275,7 +275,7 @@ def render_home(
         + '<section class="panel"><h2>我的申请记录</h2>'
         + _table(("应用", "状态", "审核备注"), request_rows)
         + "</section>"
-        + "<footer>OAuth 2.0 授权码 + PKCE · 统一身份认证</footer>"
+        + "<footer>统一身份认证 · 自定义单点登录规范</footer>"
     )
     return _shell("用户中心", content, wide=True, topbar=topbar)
 
@@ -297,7 +297,7 @@ def render_apply_form(*, action: str, lt: str, error: str, values: dict[str, str
     content = (
         _brand_block("AUTHCENTER · 应用接入")
         + "<h1>应用接入申请</h1>"
-        + '<p class="sub">填写应用信息，由管理员审核。通过后生成 Client ID，应用即可通过标准授权码流程接入。</p>'
+        + '<p class="sub">填写应用信息，由管理员审核。通过后生成 Client ID，应用即可通过统一登录流程接入。</p>'
         + _error(error)
         + f'<form method="post" action="{_esc(action)}">'
         + f'<input type="hidden" name="lt" value="{_esc(lt)}">'
@@ -487,11 +487,11 @@ def render_admin_console(
         + f'<div class="stat"><div class="value">{len(users)}</div><div class="label">注册用户</div></div>'
         + "</div>"
         + '<section class="panel"><h2>应用接入申请</h2>'
-        + '<p class="hint">通过后自动创建 OAuth 客户端（Client ID），回调地址按填写值精确匹配。</p>'
+        + '<p class="hint">通过后自动创建接入应用（Client ID），回调地址按填写值精确匹配。</p>'
         + _table(("编号", "应用", "首页", "回调地址", "联系人", "用途", "状态", "操作"), app_request_rows)
         + "</section>"
         + '<section class="panel"><h2>用户授权申请</h2>'
-        + '<p class="hint">只有「已通过」的用户才能从对应应用换取授权码；撤销即时生效。</p>'
+        + '<p class="hint">只有「已通过」的用户才能从对应应用登录；撤销即时生效。</p>'
         + _table(("用户", "应用", "申请理由", "状态", "审核备注", "操作"), grant_rows_html)
         + "</section>"
         + '<section class="panel"><h2>已接入应用</h2>'

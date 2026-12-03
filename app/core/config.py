@@ -25,10 +25,9 @@ class Settings(BaseSettings):
     cookie_secure: bool = False
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
 
-    # 有效期（秒）：会话 8h、授权码 90s、访问令牌 1h、表单令牌 10min
+    # 有效期（秒）：会话 8h、一次性登录票据 90s、表单令牌 10min
     session_lifetime: int = Field(default=28_800, ge=300, le=604_800)
-    code_lifetime: int = Field(default=90, ge=10, le=600)
-    access_token_lifetime: int = Field(default=3600, ge=60, le=86_400)
+    ticket_lifetime: int = Field(default=90, ge=10, le=600)
     form_token_lifetime: int = Field(default=600, ge=30, le=1800)
 
     # 登录失败锁定

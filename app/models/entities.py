@@ -55,7 +55,7 @@ class Admin(TimestampMixin, Base):
 
 
 class Client(TimestampMixin, Base):
-    """已接入应用（OAuth 客户端）。回调地址精确匹配，不使用正则。"""
+    """已接入应用。回调地址精确匹配，不使用正则。"""
 
     __tablename__ = "auth_clients"
     __table_args__ = (
@@ -103,7 +103,7 @@ class ClientRequest(TimestampMixin, Base):
 
 
 class UserGrant(TimestampMixin, Base):
-    """用户对应用的授权，同时承载申请与审批流水。只有 approved 可换取授权码。
+    """用户对应用的授权，同时承载申请与审批流水。只有 approved 可签发登录票据。
 
     ``user_id`` / ``client_pk`` 是应用层维护的逻辑引用：数据库不建外键，
     写入前由 Store 校验两端存在，读取时用显式 JOIN 过滤孤儿记录。

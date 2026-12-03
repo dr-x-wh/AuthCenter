@@ -1,7 +1,7 @@
 """零依赖的 urlencoded 表单解析。
 
 Starlette 1.10 的 ``Request.form()`` 即便解析 urlencoded 也要求安装
-python-multipart；页面表单与 OAuth token 端点只用
+python-multipart；页面表单与协议端点只用
 ``application/x-www-form-urlencoded``，这里自行解析，既避免新增依赖，
 也便于限制请求体大小。
 """

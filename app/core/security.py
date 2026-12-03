@@ -1,4 +1,4 @@
-"""密码哈希、常量时间比较、不透明令牌与 PKCE 计算（仅标准库）。
+"""密码哈希、常量时间比较、不透明令牌与挑战码计算（仅标准库）。
 
 scrypt 是内存硬算法，可抵御 GPU/ASIC 暴力破解；不引入 passlib / bcrypt /
 argon2，避免给部署增加编译依赖。
@@ -71,7 +71,7 @@ def constant_time_compare(left: str, right: str) -> bool:
 
 
 def new_opaque_token() -> str:
-    """256 bit 熵的 URL 安全随机串，用于会话 ID / 授权码 / 访问令牌。"""
+    """256 bit 熵的 URL 安全随机串，用于会话 ID / 登录票据 / 表单令牌。"""
     return secrets.token_urlsafe(32)
 
 
@@ -81,7 +81,7 @@ def new_labeled_token(prefix: str) -> str:
     return f"{prefix}{separator}{secrets.token_urlsafe(18)}"
 
 
-def pkce_s256(verifier: str) -> str:
-    """计算 PKCE S256 challenge：BASE64URL(SHA256(ASCII(verifier)))。"""
-    digest = hashlib.sha256(verifier.encode("ascii", errors="ignore")).digest()
+def challenge_from_proof(proof: str) -> str:
+    """由证明串计算挑战码：BASE64URL(SHA256(ASCII(proof)))。"""
+    digest = hashlib.sha256(proof.encode("ascii", errors="ignore")).digest()
     return _b64encode(digest)

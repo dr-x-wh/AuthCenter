@@ -9,7 +9,8 @@ import re
 from urllib.parse import urlsplit
 
 USERNAME_PATTERN = re.compile(r"[A-Za-z0-9_.-]{3,64}")
-PKCE_PATTERN = re.compile(r"[A-Za-z0-9\-._~]{43,128}")
+PROOF_PATTERN = re.compile(r"[A-Za-z0-9\-._~]{43,128}")
+CHALLENGE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 MAX_REDIRECT_URIS = 10
 
 # 与实体列宽对齐：超长输入在应用层拒绝，不依赖数据库抛 DataError。
@@ -28,7 +29,6 @@ MAX_LENGTHS = {
     "reason": 2000,
     "note": 2000,
     "state": 512,
-    "scope": 512,
 }
 
 FIELD_LABELS = {
@@ -46,7 +46,6 @@ FIELD_LABELS = {
     "reason": "申请理由",
     "note": "审核备注",
     "state": "state",
-    "scope": "scope",
 }
 
 

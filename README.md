@@ -1,26 +1,57 @@
 # AuthCenter — 现代化统一认证中心
 
-基于 **FastAPI + PostgreSQL + Redis** 的统一认证系统。对外采用现代化 HTTP 服务标准（**OAuth 2.0 授权码流程 + 强制 PKCE + Bearer 令牌**），业务上参考 CAS 的「应用接入审核 → 用户申请授权 → 管理员审核 → 单点登录」闭环，但不实现 CAS 协议本身。
+基于 **FastAPI + PostgreSQL + Redis** 的统一认证系统。对外只提供**按本系统业务自行定义的统一登录规范**（应用跳转签票 → 应用后端验票取身份），业务上参考 CAS 的「应用接入审核 → 用户申请授权 → 管理员审核 → 单点登录」闭环，但不实现任何第三方协议兼容层。
 
-设计上以业务需求为唯一准绳：**只保留必要的页面与接口**（共 19 个路径），不提供 REST 管理 API、旧版 CAS 端点、代理票据、SLO、Discovery、JWKS、刷新令牌等用不到的能力。零新增运行时依赖。
+设计以业务需求为唯一准绳：**只保留必要的页面与接口**（共 18 个路径），不提供管理 REST API、身份层签名令牌、发现端点、刷新凭证、票据自省、跨应用登出等用不到的能力。零新增运行时依赖。
+
+**职责边界**：本系统只关注「为三方应用确认当前用户身份」这一件事。验票成功后由三方应用自行建立并管理自己的本地会话；本系统不签发长期凭证、不维护三方应用会话、不同步登出状态。系统内的 `AUTH_USER_SID` / `AUTH_ADMIN_SID` 会话仅用于本系统自身的用户门户与管理后台，不对外提供、也不参与三方应用的会话管理。
 
 ---
 
-## 1. 三类角色与三条业务闭环
+## 1. 业务全景
+
+### 1.1 三类角色
 
 | 角色 | 入口 | 能做什么 |
 | --- | --- | --- |
-| 应用方（匿名） | `/apply` | 填写应用名称、首页地址、回调地址、联系人、用途等，提交接入申请；凭申请编号 + 联系邮箱在 `/apply/status` 查进度 |
-| 用户 | `/register`、`/login`、`/` | 注册/登录；查看已授权应用；对已接入但未授权的应用提交授权申请；查看申请流水 |
-| 管理员 | `/admin` | 首次设置向导创建初始账号；审核应用接入申请（通过后自动生成 `client_id`）；审核用户授权申请；启停应用/用户；新增管理员 |
+| 应用方（匿名） | `/apply`、`/apply/status` | 提交接入申请（应用名称、首页、回调地址、联系人、用途）；凭申请编号 + 联系邮箱查进度 |
+| 用户 | `/register`、`/login`、`/`、`/grants/request`、`/logout` | 注册/登录；查看已授权应用；对已接入但未授权的应用提交授权申请；查看申请流水 |
+| 管理员 | `/admin/*` | 首次设置向导创建初始账号；审核应用接入申请（通过后自动生成 `client_id`）；审核用户授权申请；启停应用/用户；新增管理员 |
 
-闭环：
+### 1.2 三条业务闭环
 
-1. **应用接入**：匿名提交 → 管理员审核通过 → 生成 OAuth 客户端（Client ID + 精确回调白名单）→ 应用出现在用户首页的可申请列表。
-2. **用户授权**：用户登录 → 选择应用提交授权申请 → 管理员通过 → 该用户才被允许从该应用登录。注册用户默认零授权。
+1. **应用接入**：应用方匿名提交 → 管理员审核通过 → 同一事务内生成接入应用（`client_id` + 精确回调白名单）→ 应用进入用户首页的可申请列表。驳回则写入备注，可凭编号 + 邮箱查到。
+2. **用户授权**：用户注册（默认零授权）→ 登录首页选择应用提交申请 → 管理员批准 → 该用户才被允许从该应用登录。撤销后可重新申请。
 3. **统一登录（SSO）**：
-   - **已登录**：应用跳转 `/oauth/authorize` → 系统识别会话，直接签发授权码跳回应用，无需输入密码；
-   - **未登录**：应用跳转 `/oauth/authorize` → 系统引导到 `/login?continue=...` → 登录后自动回到授权端点 → 签发授权码跳回应用。
+   - **已登录**：应用跳转 `/sso/authorize` → 系统识别会话，校验授权后直接签发一次性票据跳回应用，无需输入密码；
+   - **未登录**：应用跳转 `/sso/authorize` → 302 到 `/login?continue=...` → 登录后自动回到授权端点 → 签票跳回应用；
+   - 应用后端拿票据调 `/sso/verify` 换回当前用户身份，自行建立本地会话。
+
+### 1.3 状态机
+
+| 对象 | 状态流转 |
+| --- | --- |
+| 应用接入申请 | `pending → approved`（同时创建应用与 `client_id`）/ `rejected`（写审核备注）；只有 `pending` 可审核，重复审核拦截 |
+| 用户应用授权 | 无记录 `→ pending → approved / rejected`；`approved → revoked → pending`（重新申请）；`pending` / `approved` 期间重复申请拦截 |
+| 账号与应用 | `enabled ↔ disabled`，停用后用户不能登录、应用不能发起登录 |
+
+**授权真相**：`auth_user_grants.status == approved`。签票与验票两处都硬校验；撤销或停用对尚未核验的票据立即生效。
+
+### 1.4 端点分布（18 个路径）
+
+| 分组 | 路径 | 数量 |
+| --- | --- | --- |
+| 对外协议 | `/sso/authorize`、`/sso/verify` | 2 |
+| 用户门户 | `/`、`/register`、`/login`、`/logout`、`/grants/request` | 5 |
+| 应用方（匿名） | `/apply`、`/apply/status` | 2 |
+| 管理后台 | `/admin`、`/admin/setup`、`/admin/login`、`/admin/logout`、`/admin/review`、`/admin/toggle`、`/admin/admins` | 7 |
+| 健康检查 | `/health/live`、`/health/ready` | 2 |
+
+所有管理动作走页面表单（会话级 CSRF + 一次性 `lt` + 303 + `?notice=`），**不暴露任何管理 REST API**。
+
+### 1.5 审计流水
+
+`auth_audit_events` 只追加，记录 13 类事件：`user.registered`、`user.login`、`login.failed`、`grant.requested`、`client_request.submitted`、`client_request.reviewed`、`grant.reviewed`、`admin.setup`、`admin.login`、`admin.created`、`entity.toggled`、`ticket.issued`、`ticket.verified`。
 
 ---
 
@@ -34,23 +65,38 @@
 | 登录入口 | `/login` | `/admin/login` |
 | 会话 Cookie | `AUTH_USER_SID`，`Path=/` | `AUTH_ADMIN_SID`，`Path=/admin` |
 | Redis 会话前缀 | `auth:sso:user:*` | `auth:sso:admin:*` |
-| 可访问范围 | `/`、`/register`、`/login`、`/grants/request`、`/oauth/*` | `/admin/*` |
+| 可访问范围 | 用户门户与 `/sso/*` | `/admin/*` |
 
-管理员 Cookie 因路径限制根本不会发送到用户端与协议端点；两类凭据互不通用，任一侧的会话都无法访问另一侧页面。首次设置用 PostgreSQL 事务级 `pg_advisory_xact_lock` 保证并发下只产生一个初始管理员。
+管理员 Cookie 因路径限制根本不会发送到用户端与协议端点；两类凭据互不通用。首次设置用 PostgreSQL 事务级 `pg_advisory_xact_lock` 保证并发下只产生一个初始管理员。
 
 ---
 
-## 3. 对外协议（仅 3 个端点）
+## 3. 对外协议：自定义统一登录规范
 
-采用 **OAuth 2.0 Authorization Code + PKCE（S256 强制）** 精简剖面：`/oauth/token` 返回不透明 Bearer 令牌，应用后端用 `/oauth/userinfo` 取得当前登录用户身份。不签发 ID Token，因此不需要 JWKS；没有版本协商、没有旧端点兼容负担。
+协议按本系统业务定义，只有两个动作：**浏览器跳转签票**、**应用后端验票取身份**。业务只需要「应用知道当前登录者是谁」，因此不签发长期凭证、不协商响应类型与授权范围、不提供独立身份查询端点。
 
-| 方法 | 路径 | 关键参数 | 成功响应 |
+| 方法 | 路径 | 参数 | 成功响应 |
 | --- | --- | --- | --- |
-| GET | `/oauth/authorize` | `client_id` `redirect_uri` `response_type=code` `state` `scope` `code_challenge` `code_challenge_method=S256` | 302 `redirect_uri?code=...&state=...`；未登录 302 `/login?continue=...`；未授权 403 提示页 |
-| POST | `/oauth/token` | `grant_type=authorization_code` `code` `client_id` `redirect_uri` `code_verifier` | 200 JSON：`access_token` `token_type=Bearer` `expires_in` `scope` |
-| GET | `/oauth/userinfo` | `Authorization: Bearer <token>` | 200 JSON：`sub` `username` `name` `email`（按 scope 释放） |
+| GET | `/sso/authorize` | `client_id` `redirect_uri` `state` `challenge` | 302 `redirect_uri?ticket=...&state=...`；未登录 302 `/login?continue=...`；未授权 403 提示页 |
+| POST | `/sso/verify` | `ticket` `client_id` `redirect_uri` `proof` | 200 JSON：`{"user": {"id", "username", "display_name", "email"}}` |
 
-错误一律返回标准 OAuth JSON（如 `{"error":"invalid_grant","error_description":"..."}`），并带 `Cache-Control: no-store`；客户端与回调地址验证通过前**绝不重定向**，避免开放重定向。
+**挑战码**：应用后端生成 43–128 字符随机串 `proof`，`challenge = BASE64URL(SHA256(ASCII(proof)))`（固定 43 字符）。票据绑定 `challenge`，验票时重新计算并做常量时间比对；即使票据在回跳途中被截获，没有 `proof` 也换不到身份。
+
+**错误响应**：统一 `{"error": "<code>", "message": "<说明>"}` + `Cache-Control: no-store`，错误码由本系统自定义：
+
+| 错误码 | 含义 |
+| --- | --- |
+| `missing_parameters` | 缺少必要参数 |
+| `invalid_parameters` | `challenge` / `state` 格式或长度不合法 |
+| `client_unavailable` | 应用未接入或已停用 |
+| `redirect_uri_mismatch` | 回调地址与注册值 / 签票时不一致 |
+| `ticket_invalid` | 票据无效、过期或已使用 |
+| `ticket_client_mismatch` | 票据不属于该应用 |
+| `proof_mismatch` | 挑战码校验失败 |
+| `account_unavailable` | 用户不存在或已停用 |
+| `grant_revoked` | 用户授权已撤销或未批准 |
+
+客户端与回调地址验证通过前**绝不重定向**，避免开放重定向。应用拿到身份后自行建立本地会话；本系统不做跨应用登出广播。
 
 ### 应用接入示例（纯标准库）
 
@@ -61,40 +107,33 @@ BASE = "http://127.0.0.1:8000"
 CLIENT_ID = "ac_xxx"                       # 管理员批准接入申请后生成
 REDIRECT = "https://app.example.com/callback"
 
-# 1) 应用后端生成 PKCE 并保存 verifier 到自己的会话
-verifier = secrets.token_urlsafe(50)
+# 1) 应用后端生成证明串（保存在自己的会话中），算出挑战码
+proof = secrets.token_urlsafe(50)
 challenge = base64.urlsafe_b64encode(
-    hashlib.sha256(verifier.encode("ascii")).digest()
+    hashlib.sha256(proof.encode("ascii")).digest()
 ).decode().rstrip("=")
 
 # 2) 浏览器跳转到认证中心
 params = {
     "client_id": CLIENT_ID,
     "redirect_uri": REDIRECT,
-    "response_type": "code",
     "state": secrets.token_urlsafe(16),
-    "scope": "openid profile email",
-    "code_challenge": challenge,
-    "code_challenge_method": "S256",
+    "challenge": challenge,
 }
-authorize_url = f"{BASE}/oauth/authorize?{urllib.parse.urlencode(params)}"
+authorize_url = f"{BASE}/sso/authorize?{urllib.parse.urlencode(params)}"
 
-# 3) 回调里拿到 code 后，后端兑换令牌
-token_body = urllib.parse.urlencode({
-    "grant_type": "authorization_code",
-    "code": code,
+# 3) 回调里拿到 ticket 后，应用后端验票并取回用户身份
+verify_body = urllib.parse.urlencode({
+    "ticket": ticket,
     "client_id": CLIENT_ID,
     "redirect_uri": REDIRECT,
-    "code_verifier": verifier,
+    "proof": proof,
 }).encode()
-req = urllib.request.Request(f"{BASE}/oauth/token", data=token_body,
+req = urllib.request.Request(f"{BASE}/sso/verify", data=verify_body,
                              headers={"Content-Type": "application/x-www-form-urlencoded"})
-access_token = json.load(urllib.request.urlopen(req))["access_token"]
-
-# 4) 取得登录用户身份，建立应用本地会话
-info = urllib.request.urlopen(urllib.request.Request(
-    f"{BASE}/oauth/userinfo", headers={"Authorization": f"Bearer {access_token}"}))
-user = json.load(info)   # {"sub": "1", "username": "alice", "name": "...", "email": "..."}
+identity = json.load(urllib.request.urlopen(req))["user"]
+# {"id": 1, "username": "alice", "display_name": "爱丽丝", "email": "..."}
+# 到这里应用自行建立本地会话即可
 ```
 
 > 使用 `http` 回调仅限开发环境；`ENV=production` 会强制 Cookie `Secure=true`、禁止 DEBUG 日志，并拒绝非 https 回调地址。
@@ -119,10 +158,8 @@ user = json.load(info)   # {"sub": "1", "username": "alice", "name": "...", "ema
 | `/admin/review` | POST | 审核接入申请 / 授权申请（含撤销） |
 | `/admin/toggle` | POST | 启用/停用应用或用户 |
 | `/admin/admins` | POST | 新增管理员 |
-| `/oauth/authorize` `/oauth/token` `/oauth/userinfo` | GET/POST/GET | 见第 3 节 |
+| `/sso/authorize` `/sso/verify` | GET/POST | 见第 3 节 |
 | `/health/live` `/health/ready` | GET | 存活 / 就绪检查 |
-
-所有管理动作走页面表单（隐藏 CSRF 字段 + 303 回控制台），**不暴露任何管理 REST API**。
 
 ---
 
@@ -134,29 +171,39 @@ user = json.load(info)   # {"sub": "1", "username": "alice", "name": "...", "ema
 | `auth_admins` | 管理员（独立表，`is_initial` 标记向导创建的账号） |
 | `auth_clients` | 已接入应用：`client_id`、首页、`redirect_uris`（JSONB 精确白名单）、启停状态、来源申请编号 |
 | `auth_client_requests` | 应用接入申请：`public_id`（`REQ-…`）、联系信息、状态 `pending/approved/rejected`、审核备注、批准后的 `client_id` |
-| `auth_user_grants` | 用户↔应用授权，唯一约束 `(user_id, client_pk)`；状态 `pending/approved/rejected/revoked`，**只有 approved 可换取授权码** |
-| `auth_audit_events` | 注册、登录、申请、审核、签码、发令牌等关键流水（只追加） |
+| `auth_user_grants` | 用户↔应用授权，唯一约束 `(user_id, client_pk)`；状态 `pending/approved/rejected/revoked`，**只有 approved 可签发登录票据** |
+| `auth_audit_events` | 关键业务流水（只追加） |
 
 ### 约束分层
 
 | 层 | 职责 | 落地方式 |
 | --- | --- | --- |
 | **数据库（DDL）** | 主键、非空、默认值、唯一约束 | `0001` 迁移显式声明并命名：6 个 `pk_*`、5 个 `uq_*`，`is_active` / `is_initial` / `enabled` / `redirect_uris` / 两张表的 `status` / `created_at` / `updated_at` 均有 `DEFAULT` |
-| **应用层** | 外键（引用完整性） | **不建外键**。`Store.request_grant()` 写入前校验用户与应用存在；读取侧用显式 `JOIN` 天然过滤孤儿记录 |
-| **应用层** | 触发器 | **不建触发器**。`updated_at` 由 SQLAlchemy `onupdate` 维护 |
+| **应用层** | 引用完整性 | **不建外键**。`Store.request_grant()` 写入前校验用户与应用存在；读取侧用显式 `JOIN` 天然过滤孤儿记录 |
+| **应用层** | 时间戳维护 | **不建触发器**。`updated_at` 由 SQLAlchemy `onupdate` 维护 |
 | **应用层** | 字段校验、状态枚举 | **不建 CHECK**。`services/validation.py` 统一负责格式、长度（与列宽对齐）、URL 合法性、状态枚举与审计主体类型；超长输入在写入前被拒绝 |
 
-数据库只做「结构正确」的最后防线，不做业务判断；所有规则可从代码直接追溯。冒烟测试会查询 `pg_constraint` / `information_schema` 验证：主键 6、唯一 5、默认值齐全、**外键 0、CHECK 0、触发器 0**。
+数据库只做「结构正确」的最后防线，不做业务判断。冒烟测试会查询 `pg_constraint` / `information_schema` 验证：主键 6、唯一 5、默认值齐全、**外键 0、CHECK 0、触发器 0**。
 
-会话、授权码、访问令牌、表单令牌、限流计数均存 Redis 并带 TTL，不落库。开发阶段不承载生产数据，结构演进统一收敛在唯一 `0001` 初始迁移。
+### Redis 状态（全部带 TTL，不落库）
+
+| 前缀 | 内容 | 有效期 |
+| --- | --- | --- |
+| `auth:sso:user:*` / `auth:sso:admin:*` | 两类账号会话（含 CSRF 值） | 8h |
+| `auth:ticket:*` | 一次性登录票据，绑定应用、回调、挑战码与用户 | 90s |
+| `auth:form:<用途>:*` | 一次性表单令牌 `lt` | 10min |
+| `auth:fail:*` / `auth:lock:*` | 登录失败计数与锁定 | 5min |
+| `auth:rate:*` | 匿名接入申请限流计数 | 1h |
+
+开发阶段不承载生产数据，结构演进统一收敛在唯一 `0001` 初始迁移。
 
 ---
 
 ## 6. 安全设计
 
 - **回调地址精确匹配**：注册时逐个校验为不含 fragment / 凭据的 http(s) 绝对地址，授权时字符串精确比对，不使用正则或前缀匹配。
-- **强制 PKCE**：`code_challenge_method` 必须为 `S256`；授权码一次性（Redis `GETDEL`，90 秒），绑定应用、回调、challenge；`state` 原样回传。
-- **授权硬校验**：签发授权码、兑换令牌、查询 userinfo **三处**都要求 `approved` 授权；撤销/停用即时生效，已发放令牌也立即失效。
+- **挑战码与票据**：票据一次性（Redis `GETDEL`，90 秒），绑定应用、回调与挑战码；`state` 原样回传；验票时常量时间比对挑战码。
+- **授权硬校验**：签发票据与核验票据**两处**都要求 `approved` 授权；撤销/停用对尚未核验的票据立即生效。
 - **表单防护**：一次性 `lt`（匿名与登录/注册/向导）、会话级 CSRF（门户与管理动作）、登录失败 5 次锁定 5 分钟、匿名申请按 IP 限流。
 - **账号防护**：scrypt 内存硬哈希 + 常量时间比较；HttpOnly / SameSite=Lax Cookie，生产强制 Secure；用户枚举统一错误文案。
 - **渲染与存储**：所有外部文本 HTML 转义；全部 SQL 走 SQLAlchemy 参数化 / ORM；初始管理员用事务级 advisory lock 防并发。
@@ -191,19 +238,20 @@ uv run --env-file .env uvicorn app.asgi:app --host 127.0.0.1 --port 8000
 uv run ruff check app migrations scripts
 uv run ruff format --check app migrations scripts
 uv run --env-file .env alembic check
-uv run --env-file .env python scripts/smoke_test.py     # 91 项，脚本自清库，可重复运行
+uv run --env-file .env python scripts/smoke_test.py     # 99 项端到端冒烟，脚本自清库，可重复运行
 ```
 
-冒烟测试覆盖：数据库约束分层落库、设置向导并发唯一、双账号隔离、应用层字段长度/格式校验、接入申请与审核、授权申请与审核、两条 SSO 路径、PKCE 与授权码一次性、令牌与身份查询、撤销/停用即时生效、匿名限流、端点精简。
+冒烟测试覆盖：数据库约束分层落库、设置向导并发唯一、双账号隔离、应用层字段长度/格式校验、接入申请与审核、授权申请与审核、两条 SSO 路径、挑战码与票据一次性、撤销/停用即时生效、匿名限流、端点精简。
+
+**上手顺序**：打开 `/admin` → 设置初始管理员 → 应用方在 `/apply` 提交接入 → 后台批准拿到 `client_id` → 用户 `/register` 注册并申请授权 → 后台批准 → 应用按第 3 节接入。
 
 ---
 
 ## 8. 范围说明（刻意不做）
 
-- **不做 CAS 协议**：1.0/2.0/3.0 端点、ST/PT/PGT、XML 校验视图、SLO、代理链全部移除。
-- **不做完整 OIDC 身份层**：无 ID Token / JWKS / Discovery / Session Management；业务只需要「应用知道当前登录者是谁」，`userinfo` 已足够。
-- **不做多余令牌能力**：无 refresh token、introspection、revocation、client credentials、device flow；应用自行管理本地会话，登出不跨应用广播。
+- **不做任何第三方协议兼容层**：不提供旧版端点、XML 校验视图、代理票据链。
+- **不做身份层签名令牌**：无签名身份令牌 / 密钥发现 / 会话管理端点；业务只需要「应用知道当前登录者是谁」，验票响应已满足。
+- **不做多余凭证能力**：无 refresh / introspection / revocation / client credentials / device flow；应用自行管理本地会话。
+- **不做跨应用登出广播**：单应用登出不影响其他应用已建立的本地会话。
 - **不做管理 REST API**：管理操作全部在后台页面完成。
-- **不做外部身份源**：无 LDAP / OAuth 第三方登录 / MFA / SAML。
-
-如果需要其中某项（例如给 SPA 或移动端补 OIDC ID Token + JWKS），可在现有三个协议端点之外增量添加，不必改动账号与授权模型。
+- **不做外部身份源**：无 LDAP / 第三方登录 / MFA / SAML。

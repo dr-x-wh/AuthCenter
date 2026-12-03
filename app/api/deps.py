@@ -10,8 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import Settings
 from app.repositories.store import Store
 from app.services.identity import IdentityService
-from app.services.oauth import OAuthService
 from app.services.sessions import SessionStore
+from app.services.sso import SsoService
 from app.services.workflows import AdminFlow, ApplyFlow, PortalFlow
 
 
@@ -54,11 +54,11 @@ async def get_identity(store: StoreDep, sessions: SessionsDep, request: Request)
 IdentityDep = Annotated[IdentityService, Depends(get_identity)]
 
 
-async def get_oauth(store: StoreDep, sessions: SessionsDep, request: Request) -> OAuthService:
-    return OAuthService(store, sessions, get_settings(request))
+async def get_sso(store: StoreDep, sessions: SessionsDep, request: Request) -> SsoService:
+    return SsoService(store, sessions, get_settings(request))
 
 
-OAuthServiceDep = Annotated[OAuthService, Depends(get_oauth)]
+SsoServiceDep = Annotated[SsoService, Depends(get_sso)]
 
 
 async def get_portal(

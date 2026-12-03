@@ -151,7 +151,7 @@ class Store:
     async def review_client_request(
         self, request_id: int, approve: bool, note: str, reviewer: str
     ) -> tuple[str, Client | None]:
-        """审核接入申请；批准时在同一事务内生成 OAuth 客户端。"""
+        """审核接入申请；批准时在同一事务内生成接入应用。"""
         record = await self.db.get(ClientRequest, request_id)
         if record is None:
             return validation.Result.MISSING, None

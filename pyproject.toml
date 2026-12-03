@@ -1,7 +1,7 @@
 [project]
 name = "authcenter"
 version = "0.1.0"
-description = "Modern unified authentication center (OAuth 2.0 + PKCE)"
+description = "Modern unified authentication center with a custom single sign-on protocol"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [

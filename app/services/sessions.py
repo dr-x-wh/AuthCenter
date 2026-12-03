@@ -1,4 +1,4 @@
-"""Redis 状态中心：两类会话、授权码、访问令牌、一次性表单令牌与限流。"""
+"""Redis 状态中心：两类会话、一次性登录票据、表单令牌与限流。"""
 
 import json
 from typing import Any, Literal
@@ -42,15 +42,15 @@ class SessionStore:
         return token
 
     # ── 一次性表单令牌（匿名表单与登录/注册/设置向导） ────────────────────
-    async def new_form_token(self, scope: str) -> str:
+    async def new_form_token(self, purpose: str) -> str:
         token = new_opaque_token()
-        await self.redis.set(self._key("form", scope, token), "1", ex=self.settings.form_token_lifetime)
+        await self.redis.set(self._key("form", purpose, token), "1", ex=self.settings.form_token_lifetime)
         return token
 
-    async def consume_form_token(self, scope: str, token: str) -> bool:
+    async def consume_form_token(self, purpose: str, token: str) -> bool:
         if not token:
             return False
-        return await self.redis.getdel(self._key("form", scope, token)) is not None
+        return await self.redis.getdel(self._key("form", purpose, token)) is not None
 
     # ── 登录失败锁定 ──────────────────────────────────────────────────────
     async def is_login_locked(self, kind: AccountKind, username: str) -> bool:
@@ -69,8 +69,8 @@ class SessionStore:
         await self.redis.delete(self._key("fail", kind, username), self._key("lock", kind, username))
 
     # ── 匿名提交限流 ──────────────────────────────────────────────────────
-    async def within_rate_limit(self, scope: str, identity: str, limit: int, window: int) -> bool:
-        key = self._key("rate", scope, identity)
+    async def within_rate_limit(self, purpose: str, identity: str, limit: int, window: int) -> bool:
+        key = self._key("rate", purpose, identity)
         count = await self.redis.incr(key)
         if count == 1:
             await self.redis.expire(key, window)
@@ -89,19 +89,11 @@ class SessionStore:
         if sid:
             await self.redis.delete(self._key("sso", kind, sid))
 
-    # ── 一次性授权码与访问令牌 ────────────────────────────────────────────
-    async def store_code(self, payload: dict[str, Any]) -> str:
-        return await self._put("code", payload=payload, ttl=self.settings.code_lifetime)
+    # ── 一次性登录票据 ────────────────────────────────────────────────────
+    async def store_ticket(self, payload: dict[str, Any]) -> str:
+        return await self._put("ticket", payload=payload, ttl=self.settings.ticket_lifetime)
 
-    async def consume_code(self, code: str) -> dict[str, Any] | None:
-        if not code:
+    async def consume_ticket(self, ticket: str) -> dict[str, Any] | None:
+        if not ticket:
             return None
-        return _decode(await self.redis.getdel(self._key("code", code)))
-
-    async def store_access_token(self, payload: dict[str, Any]) -> str:
-        return await self._put("token", payload=payload, ttl=self.settings.access_token_lifetime)
-
-    async def get_access_token(self, token: str) -> dict[str, Any] | None:
-        if not token:
-            return None
-        return _decode(await self.redis.get(self._key("token", token)))
+        return _decode(await self.redis.getdel(self._key("ticket", ticket)))
