@@ -1,3 +1,5 @@
+"""健康检查：仅保留存活与就绪两个端点。"""
+
 import logging
 from asyncio import timeout
 
@@ -15,33 +17,22 @@ router = APIRouter(prefix="/health", tags=["健康检查"])
 
 READINESS_TIMEOUT = 3
 
-health_up = {"status": "UP"}
-health_down = {"status": "DOWN"}
+
+@router.get("/live", summary="存活检查")
+async def live() -> dict[str, str]:
+    return {"status": "UP"}
 
 
-@router.get("")
-@router.get("/live")
-@router.get("/startup")
-async def live() -> dict:
-    return health_up
-
-
-@router.get("/ready")
+@router.get("/ready", summary="就绪检查")
 async def ready(db: DBSession, redis: RedisClient) -> JSONResponse:
     try:
         async with timeout(READINESS_TIMEOUT):
             await db.execute(text("SELECT 1"))
             is_ready = await redis.ping()
-
     except TimeoutError:
         logger.warning("就绪检查超时")
         is_ready = False
-
     except (OSError, InterfaceError, PostgresError, RedisError, SQLAlchemyError) as exc:
         logger.warning("就绪检查失败：%s", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
         is_ready = False
-
-    if is_ready:
-        return JSONResponse(health_up)
-
-    return JSONResponse(content=health_down, status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
+    return JSONResponse({"status": "UP" if is_ready else "DOWN"}, status_code=200 if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE)
