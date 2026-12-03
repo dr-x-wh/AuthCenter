@@ -1,8 +1,8 @@
-"""统一认证中心配置：只保留业务运行必需的项。"""
+"""统一认证中心配置：只保留会被代码实际读取的项。"""
 
 from typing import Literal, Self
 
-from pydantic import Field, ValidationInfo, field_validator, model_validator
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 LogLevel = Literal["ERROR", "WARNING", "INFO", "DEBUG"]
@@ -17,9 +17,6 @@ class Settings(BaseSettings):
     database_url: str
     redis_url: str
     log_level: LogLevel
-
-    # 对外基址，仅用于生成应用接入示例链接
-    public_base_url: str = "http://127.0.0.1:8000"
 
     # 两类账号的会话 Cookie（管理员 Cookie 限定 /admin 路径，不会发往用户端与协议端点）
     user_cookie_name: str = "AUTH_USER_SID"
@@ -44,23 +41,16 @@ class Settings(BaseSettings):
 
     redis_namespace: str = "auth"
 
-    @field_validator("log_level")
-    @classmethod
-    def validate_log_level(cls, level: LogLevel, info: ValidationInfo) -> LogLevel:
-        if level == "DEBUG" and info.data.get("env") == "production":
-            msg = "仅开发环境允许使用 DEBUG 日志级别"
-            raise ValueError(msg)
-        return level
-
     @model_validator(mode="after")
     def validate_production(self) -> Self:
-        """生产环境强制 HTTPS Cookie 与 HTTPS 对外地址。"""
-        if self.env == "production" and not self.cookie_secure:
-            msg = "生产环境必须设置 COOKIE_SECURE=true"
-            raise ValueError(msg)
-        if self.env == "production" and not self.public_base_url.startswith("https://"):
-            msg = "生产环境 PUBLIC_BASE_URL 必须使用 https"
-            raise ValueError(msg)
+        """生产环境强制 HTTPS Cookie 与 DEBUG 之外的日志级别。"""
+        if self.env == "production":
+            if not self.cookie_secure:
+                msg = "生产环境必须设置 COOKIE_SECURE=true"
+                raise ValueError(msg)
+            if self.log_level == "DEBUG":
+                msg = "仅开发环境允许使用 DEBUG 日志级别"
+                raise ValueError(msg)
         return self
 
 

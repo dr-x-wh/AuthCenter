@@ -35,4 +35,6 @@ async def ready(db: DBSession, redis: RedisClient) -> JSONResponse:
     except (OSError, InterfaceError, PostgresError, RedisError, SQLAlchemyError) as exc:
         logger.warning("就绪检查失败：%s", exc, exc_info=logger.isEnabledFor(logging.DEBUG))
         is_ready = False
-    return JSONResponse({"status": "UP" if is_ready else "DOWN"}, status_code=200 if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE)
+    return JSONResponse(
+        {"status": "UP" if is_ready else "DOWN"}, status_code=200 if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE
+    )

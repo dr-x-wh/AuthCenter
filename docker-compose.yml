@@ -33,8 +33,6 @@ services:
       DATABASE_URL: postgresql+asyncpg://postgres:123456@postgres:5432/app
       REDIS_URL: redis://:123456@redis:6379/0
       LOG_LEVEL: INFO
-      ADMIN_API_KEY: ${ADMIN_API_KEY:-dev-only-change-me}
-      CAS_SERVER_URL: http://127.0.0.1:8000
     ports:
       - "8000:8000"
     depends_on:

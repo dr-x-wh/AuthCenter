@@ -1,7 +1,12 @@
-"""数据访问层：所有 SQL 集中于此，写操作自行提交事务。"""
+"""数据访问层：所有 SQL 集中于此，写操作自行提交事务。
+
+数据库只保证主键 / 非空 / 默认值 / 唯一约束；原本由外键承担的引用完整性、
+状态枚举、字段格式与长度校验均在此层与 ``services/validation.py`` 完成。
+"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -10,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.clock import utc_now
 from app.core.security import hash_password, new_labeled_token
 from app.models import Admin, AuditEvent, Client, ClientRequest, User, UserGrant
+from app.services import validation
 
 _SETUP_LOCK_ID = 918_273_645
 
@@ -33,6 +39,16 @@ class Store:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
+    async def _commit_new(self, entity: object) -> bool:
+        """插入新记录；唯一约束冲突由数据库拦截，此处转成布尔结果。"""
+        self.db.add(entity)
+        try:
+            await self.db.commit()
+        except IntegrityError:
+            await self.db.rollback()
+            return False
+        return True
+
     # ── 用户 ──────────────────────────────────────────────────────────────
     async def user_by_username(self, username: str) -> User | None:
         result = await self.db.execute(select(User).where(User.username == username))
@@ -52,13 +68,7 @@ class Store:
             email=email or None,
             display_name=display_name or None,
         )
-        self.db.add(user)
-        try:
-            await self.db.commit()
-        except IntegrityError:
-            await self.db.rollback()
-            return None
-        return user
+        return user if await self._commit_new(user) else None
 
     # ── 管理员 ────────────────────────────────────────────────────────────
     async def count_admins(self) -> int:
@@ -88,13 +98,7 @@ class Store:
             display_name=display_name or None,
             is_initial=True,
         )
-        self.db.add(admin)
-        try:
-            await self.db.commit()
-        except IntegrityError:
-            await self.db.rollback()
-            return None
-        return admin
+        return admin if await self._commit_new(admin) else None
 
     async def create_admin(self, username: str, password: str, display_name: str) -> Admin | None:
         admin = Admin(
@@ -102,13 +106,7 @@ class Store:
             password_hash=hash_password(password),
             display_name=display_name or None,
         )
-        self.db.add(admin)
-        try:
-            await self.db.commit()
-        except IntegrityError:
-            await self.db.rollback()
-            return None
-        return admin
+        return admin if await self._commit_new(admin) else None
 
     # ── 已接入应用 ────────────────────────────────────────────────────────
     async def client_by_client_id(self, client_id: str) -> Client | None:
@@ -146,32 +144,25 @@ class Store:
         result = await self.db.execute(select(ClientRequest).where(ClientRequest.public_id == public_id))
         return result.scalar_one_or_none()
 
-    async def list_client_requests(self, status: str | None = None) -> Sequence[ClientRequest]:
-        stmt = select(ClientRequest)
-        if status:
-            stmt = stmt.where(ClientRequest.status == status)
-        result = await self.db.execute(stmt.order_by(ClientRequest.id.desc()))
+    async def list_client_requests(self) -> Sequence[ClientRequest]:
+        result = await self.db.execute(select(ClientRequest).order_by(ClientRequest.id.desc()))
         return result.scalars().all()
 
     async def review_client_request(
-        self,
-        request_id: int,
-        action: str,
-        note: str,
-        reviewer: str,
+        self, request_id: int, approve: bool, note: str, reviewer: str
     ) -> tuple[str, Client | None]:
-        """审核接入申请；批准时在同一个事务内生成 OAuth 客户端。"""
+        """审核接入申请；批准时在同一事务内生成 OAuth 客户端。"""
         record = await self.db.get(ClientRequest, request_id)
         if record is None:
-            return "missing", None
-        if record.status != "pending":
-            return "not_pending", None
+            return validation.Result.MISSING, None
+        if record.status != validation.Status.PENDING:
+            return validation.Result.NOT_PENDING, None
         client: Client | None = None
-        record.status = "approved" if action == "approve" else "rejected"
+        record.status = validation.Status.APPROVED if approve else validation.Status.REJECTED
         record.review_note = note or None
         record.reviewed_by = reviewer
         record.reviewed_at = utc_now()
-        if action == "approve":
+        if approve:
             client_id = new_labeled_token("ac")
             client = Client(
                 client_id=client_id,
@@ -187,9 +178,9 @@ class Store:
             self.db.add(client)
             record.client_id = client_id
         await self.db.commit()
-        return "ok", client
+        return validation.Result.OK, client
 
-    # ── 用户应用授权 ──────────────────────────────────────────────────────
+    # ── 用户应用授权（逻辑引用，无数据库外键） ────────────────────────────
     async def grant(self, user_id: int, client_pk: int) -> UserGrant | None:
         result = await self.db.execute(
             select(UserGrant).where(UserGrant.user_id == user_id, UserGrant.client_pk == client_pk),
@@ -198,9 +189,10 @@ class Store:
 
     async def is_approved(self, user_id: int, client_pk: int) -> bool:
         record = await self.grant(user_id, client_pk)
-        return record is not None and record.status == "approved"
+        return record is not None and record.status == validation.Status.APPROVED
 
     async def user_grant_rows(self, user_id: int) -> list[tuple[UserGrant, Client]]:
+        """显式 JOIN 天然过滤孤儿引用，替代外键的读取侧保证。"""
         stmt = (
             select(UserGrant, Client)
             .join(Client, UserGrant.client_pk == Client.id)
@@ -210,63 +202,76 @@ class Store:
         result = await self.db.execute(stmt)
         return list(result.all())
 
-    async def grant_rows(self, status: str | None = None) -> list[tuple[UserGrant, str, str]]:
+    async def grant_rows(self) -> list[tuple[UserGrant, str, str]]:
         stmt = (
             select(UserGrant, User.username, Client.name)
             .join(User, UserGrant.user_id == User.id)
             .join(Client, UserGrant.client_pk == Client.id)
+            .order_by(UserGrant.id.desc())
         )
-        if status:
-            stmt = stmt.where(UserGrant.status == status)
-        result = await self.db.execute(stmt.order_by(UserGrant.id.desc()))
+        result = await self.db.execute(stmt)
         return list(result.all())
 
     async def request_grant(self, user_id: int, client_pk: int, reason: str) -> str:
+        """写入前校验两端引用存在，替代外键的写入侧保证。"""
+        if await self.user_by_id(user_id) is None or await self.client_by_id(client_pk) is None:
+            return validation.Result.INVALID_REFERENCE
         record = await self.grant(user_id, client_pk)
         if record is None:
-            self.db.add(UserGrant(user_id=user_id, client_pk=client_pk, status="pending", reason=reason or None))
+            self.db.add(
+                UserGrant(
+                    user_id=user_id,
+                    client_pk=client_pk,
+                    status=validation.Status.PENDING,
+                    reason=reason or None,
+                ),
+            )
             await self.db.commit()
-            return "ok"
-        if record.status in {"pending", "approved"}:
-            return "exists"
-        record.status = "pending"
+            return validation.Result.OK
+        if record.status in {validation.Status.PENDING, validation.Status.APPROVED}:
+            return validation.Result.EXISTS
+        record.status = validation.Status.PENDING
         record.reason = reason or None
         record.review_note = None
         record.reviewed_at = None
         await self.db.commit()
-        return "ok"
+        return validation.Result.OK
 
     async def review_grant(self, grant_id: int, action: str, note: str, reviewer: str) -> str:
         record = await self.db.get(UserGrant, grant_id)
         if record is None:
-            return "missing"
+            return validation.Result.MISSING
         if action == "revoke":
-            if record.status != "approved":
-                return "not_approved"
-            record.status = "revoked"
+            if record.status != validation.Status.APPROVED:
+                return validation.Result.NOT_APPROVED
+            record.status = validation.Status.REVOKED
         else:
-            if record.status != "pending":
-                return "not_pending"
-            record.status = "approved" if action == "approve" else "rejected"
+            if record.status != validation.Status.PENDING:
+                return validation.Result.NOT_PENDING
+            record.status = validation.Status.APPROVED if action == "approve" else validation.Status.REJECTED
         record.review_note = note or None
         record.reviewed_by = reviewer
         record.reviewed_at = utc_now()
         await self.db.commit()
-        return "ok"
+        return validation.Result.OK
 
-    # ── 通用状态切换与登录时间 ────────────────────────────────────────────
-    async def set_active(self, kind: str, entity_id: int, active: bool) -> bool:
-        model = {"user": User, "admin": Admin, "client": Client}[kind]
-        record = await self.db.get(model, entity_id)
-        if record is None:
-            return False
-        record.is_active = active  # type: ignore[attr-defined]
+    # ── 状态切换与登录时间 ────────────────────────────────────────────────
+    async def flip_active(self, kind: Literal["client", "user"], entity_id: int) -> bool:
+        """翻转启用状态：应用用 enabled，用户用 is_active。"""
         if kind == "client":
-            record.enabled = active  # type: ignore[attr-defined]
+            record = await self.db.get(Client, entity_id)
+            if record is None:
+                return False
+            record.enabled = not record.enabled
+        else:
+            record = await self.db.get(User, entity_id)
+            if record is None:
+                return False
+            record.is_active = not record.is_active
         await self.db.commit()
         return True
 
-    async def touch_login(self, kind: str, account: User | Admin) -> None:
+    async def touch_login(self, account: User | Admin) -> None:
         account.last_login_at = utc_now()
         await self.db.commit()
 
@@ -279,8 +284,11 @@ class Store:
         actor: str | None = None,
         target: str | None = None,
         ip: str | None = None,
-        detail: dict[str, object] | None = None,
     ) -> None:
+        """只追加审计流水；枚举字段在应用层校验，数据库不设 CHECK。"""
+        if actor_type not in validation.ACTOR_TYPES:
+            msg = f"非法 actor_type：{actor_type}"
+            raise ValueError(msg)
         self.db.add(
             AuditEvent(
                 event_type=event_type,
@@ -288,7 +296,6 @@ class Store:
                 actor=actor,
                 target=target,
                 client_ip=ip,
-                detail=detail,
             ),
         )
         await self.db.commit()

@@ -1,7 +1,7 @@
 [project]
 name = "authcenter"
 version = "0.1.0"
-description = "FastAPI backend for AuthCenter"
+description = "Modern unified authentication center (OAuth 2.0 + PKCE)"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -26,12 +26,12 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["ALL"]
-# D/CPY001：文档字符串与版权头由团队规范约定；FBT001/FBT002：FastAPI 查询参数
-# 普遍使用布尔默认值；RUF001-003：中文全角标点；ANN401：协议层的 Any 不可避免。
-ignore = ["D", "CPY001", "COM812", "ANN401", "RUF001", "RUF002", "RUF003", "FBT001", "FBT002"]
+# D/CPY001：文档字符串与版权头由团队规范约定；FBT001：表单渲染允许布尔开关；
+# RUF001-003：中文全角标点为项目文案规范。
+ignore = ["D", "CPY001", "COM812", "RUF001", "RUF002", "RUF003", "FBT001"]
 
 [tool.ruff.lint.pylint]
-# CAS 协议端点参数多、错误分支密集，按协议复杂度放宽复杂度类阈值。
+# 协议端点参数多、错误分支密集，按复杂度放宽阈值。
 max-args = 12
 max-positional-args = 12
 max-branches = 20

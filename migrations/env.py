@@ -1,7 +1,6 @@
 """Alembic 环境：使用异步引擎，复用应用配置与模型元数据。"""
 
 import asyncio
-from collections.abc import Callable
 
 from alembic import context
 from sqlalchemy import pool
@@ -48,5 +47,7 @@ def run_migrations_online() -> None:
     asyncio.run(run_async_migrations())
 
 
-runner: Callable[[], None] = run_migrations_offline if context.is_offline_mode() else run_migrations_online
-runner()
+if context.is_offline_mode():
+    run_migrations_offline()
+else:
+    run_migrations_online()

@@ -1,7 +1,6 @@
 """账号认证与会话绑定：用户与管理员使用独立表、独立入口、独立 Cookie。"""
 
 from dataclasses import dataclass
-from typing import Literal
 
 from fastapi import Request
 from fastapi.responses import Response
@@ -10,9 +9,7 @@ from app.core.config import Settings
 from app.core.security import new_opaque_token, verify_password
 from app.models import Admin, User
 from app.repositories.store import Store
-from app.services.sessions import SessionStore
-
-AccountKind = Literal["user", "admin"]
+from app.services.sessions import AccountKind, SessionStore
 
 
 @dataclass(frozen=True)
@@ -23,7 +20,6 @@ class Actor:
     username: str
     display_name: str | None
     csrf: str
-    sid: str
 
     @property
     def label(self) -> str:
@@ -53,9 +49,6 @@ class IdentityService:
     def cookie_name(self, kind: AccountKind) -> str:
         return self.settings.user_cookie_name if kind == "user" else self.settings.admin_cookie_name
 
-    def cookie_path(self, kind: AccountKind) -> str:
-        return "/" if kind == "user" else self.settings.admin_cookie_path
-
     async def _account_by_name(self, kind: AccountKind, username: str) -> User | Admin | None:
         if kind == "user":
             return await self.store.user_by_username(username)
@@ -66,7 +59,9 @@ class IdentityService:
             return await self.store.user_by_id(account_id)
         return await self.store.admin_by_id(account_id)
 
-    async def authenticate(self, kind: AccountKind, username: str, password: str, ip: str) -> tuple[User | Admin | None, str]:
+    async def authenticate(
+        self, kind: AccountKind, username: str, password: str, ip: str
+    ) -> tuple[User | Admin | None, str]:
         """校验凭据，返回 ``(账号, 错误提示)``；错误提示为空表示成功。"""
         if not username or not password:
             return None, "请输入用户名和密码"
@@ -78,7 +73,7 @@ class IdentityService:
             await self.store.audit("login.failed", kind, actor=username[:150], ip=ip)
             return None, "用户名或密码错误"
         await self.sessions.clear_login_failures(kind, username)
-        await self.store.touch_login(kind, account)
+        await self.store.touch_login(account)
         return account, ""
 
     async def start_session(self, kind: AccountKind, account: User | Admin) -> str:
@@ -102,7 +97,6 @@ class IdentityService:
             username=account.username,
             display_name=account.display_name,
             csrf=str(data.get("csrf", "")),
-            sid=sid,
         )
 
     def set_cookie(self, response: Response, kind: AccountKind, sid: str) -> None:
@@ -110,7 +104,7 @@ class IdentityService:
             key=self.cookie_name(kind),
             value=sid,
             max_age=self.settings.session_lifetime,
-            path=self.cookie_path(kind),
+            path="/" if kind == "user" else self.settings.admin_cookie_path,
             httponly=True,
             secure=self.settings.cookie_secure,
             samesite=self.settings.cookie_samesite,
@@ -119,7 +113,7 @@ class IdentityService:
     def clear_cookie(self, response: Response, kind: AccountKind) -> None:
         response.delete_cookie(
             key=self.cookie_name(kind),
-            path=self.cookie_path(kind),
+            path="/" if kind == "user" else self.settings.admin_cookie_path,
             httponly=True,
             secure=self.settings.cookie_secure,
             samesite=self.settings.cookie_samesite,
