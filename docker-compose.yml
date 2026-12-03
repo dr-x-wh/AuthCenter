@@ -1,6 +1,8 @@
 services:
   postgres:
     image: postgres:16-alpine
+    # 与应用的连接时区保持一致，让 timestamptz 默认值按上海时间呈现。
+    command: ["postgres", "-c", "timezone=Asia/Shanghai"]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: 123456

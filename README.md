@@ -87,7 +87,7 @@
 | 方法 | 路径 | 参数 | 成功响应 |
 | --- | --- | --- | --- |
 | GET | `/sso/authorize` | `client_id` `redirect_uri` `state` `challenge` | 302 `redirect_uri?ticket=...&state=...`；未登录 302 `/login?continue=...`；未授权 403 提示页 |
-| POST | `/sso/verify` | `ticket` `client_id` `redirect_uri` `proof` | 200 JSON：`{"user": {"id", "username", "display_name", "email"}}` |
+| POST | `/sso/verify` | `ticket` `client_id` `redirect_uri` `proof` | 200 JSON：`{"user": {"id", "username", "display_name", "email"}}`，`id` 为 UUID 字符串 |
 
 **挑战码**：应用后端生成 43–128 字符随机串 `proof`，`challenge = BASE64URL(SHA256(ASCII(proof)))`（固定 43 字符）。票据绑定 `challenge`，验票时重新计算并做常量时间比对；即使票据在回跳途中被截获，没有 `proof` 也换不到身份。
 
@@ -141,7 +141,7 @@ verify_body = urllib.parse.urlencode({
 req = urllib.request.Request(f"{BASE}/sso/verify", data=verify_body,
                              headers={"Content-Type": "application/x-www-form-urlencoded"})
 identity = json.load(urllib.request.urlopen(req))["user"]
-# {"id": 1, "username": "alice", "display_name": "爱丽丝", "email": "..."}
+# {"id": "b34054e4-57b8-426e-b26d-6f825c958e79", "username": "alice", ...}
 # 到这里应用自行建立本地会话即可
 ```
 
@@ -183,16 +183,33 @@ identity = json.load(urllib.request.urlopen(req))["user"]
 | `auth_user_grants` | 用户↔应用授权，唯一约束 `(user_id, client_pk)`；状态 `pending/approved/rejected/revoked`，**只有 approved 可签发登录票据** |
 | `auth_audit_events` | 关键业务流水（只追加） |
 
+### 全表统一标准列
+
+6 张表**全部**携带以下 5 列：DDL 由 `0001` 迁移的 `_standard_columns()` 集中定义，ORM 由 `models/base.py` 的 `StandardColumnsMixin` 提供。
+
+| 列 | 类型 | 可空 | 数据库默认值 | 含义 |
+| --- | --- | --- | --- | --- |
+| `id` | `uuid` | 否（主键） | `gen_random_uuid()` | 数据库生成 UUIDv4，应用层不生成主键 |
+| `created_by` | `uuid` | 否 | 无 | 创建主体，每次写入由应用层显式提供 |
+| `created_time` | `timestamptz` | 否 | `now()` | 数据库当前时间 |
+| `updated_by` | `uuid` | 是 | 无 | 最后更新主体 |
+| `updated_time` | `timestamptz` | 是 | 无 | 最后更新时间 |
+
+- **时区**：`timestamptz` 存储时刻、按会话时区呈现；数据库连接固定 `Asia/Shanghai`（`extensions/postgres.py` 的 `server_settings`），`now()` 与查询展示均为上海时间。部署时数据库/角色时区也应设为 `Asia/Shanghai`。
+- **主体取值**：已登录动作写当前账号 UUID；自助注册、匿名接入申请、初始管理员向导与系统自动审计流水写系统保留主体 `00000000-0000-0000-0000-000000000000`（`core/actors.py`，不会被 `gen_random_uuid()` 生成）。`created_by` / `updated_by` **不建外键** —— 用户与管理员是两套独立账号空间，主体还可能是外部应用或系统。
+- **更新语义**：新建时 `updated_by` / `updated_time` 为 NULL；首次 UPDATE 由应用层写 `updated_by`、由 SQLAlchemy `onupdate` 写 `updated_time`。审计表只追加，两列恒为 NULL。
+- **ID 传导**：`auth_user_grants.user_id` / `client_pk` 同步为 `uuid`；Redis 会话与票据中的 ID 以字符串保存、读取时解析回 UUID；`/sso/verify` 返回的 `user.id` 是 UUID 字符串。
+
 ### 约束分层
 
 | 层 | 职责 | 落地方式 |
 | --- | --- | --- |
-| **数据库（DDL）** | 主键、非空、默认值、唯一约束 | `0001` 迁移显式声明并命名：6 个 `pk_*`、5 个 `uq_*`，`is_active` / `is_initial` / `enabled` / `redirect_uris` / 两张表的 `status` / `created_at` / `updated_at` 均有 `DEFAULT` |
-| **应用层** | 引用完整性 | **不建外键**。`Store.request_grant()` 写入前校验用户与应用存在；读取侧用显式 `JOIN` 天然过滤孤儿记录 |
-| **应用层** | 时间戳维护 | **不建触发器**。`updated_at` 由 SQLAlchemy `onupdate` 维护 |
+| **数据库（DDL）** | 主键、非空、默认值、唯一约束 | `0001` 迁移显式声明并命名：6 个 `pk_*`、5 个 `uq_*`；`id` 的 `gen_random_uuid()`、`created_time` 的 `now()`，以及 `is_active` / `is_initial` / `enabled` / `redirect_uris` / 两张表的 `status` 均有 `DEFAULT`。`created_by` 的 NOT NULL 也落库 |
+| **应用层** | 引用完整性 | **不建外键**。`Store.request_grant()` 写入前校验用户与应用存在；读取侧用显式 `JOIN` 天然过滤孤儿记录；`created_by` / `updated_by` 只是 UUID 值 |
+| **应用层** | 时间戳与更新主体 | **不建触发器**。`updated_time` 由 SQLAlchemy `onupdate` 维护，`updated_by` 由 `Store._touch()` 写入 |
 | **应用层** | 字段校验、状态枚举 | **不建 CHECK**。`services/validation.py` 统一负责格式、长度（与列宽对齐）、URL 合法性、状态枚举与审计主体类型；超长输入在写入前被拒绝 |
 
-数据库只做「结构正确」的最后防线，不做业务判断。冒烟测试会查询 `pg_constraint` / `information_schema` 验证：主键 6、唯一 5、默认值齐全、**外键 0、CHECK 0、触发器 0**。
+数据库只做「结构正确」的最后防线，不做业务判断。冒烟测试会查询 `pg_constraint` / `information_schema` 验证：6 张表标准列齐全且类型/可空性正确、`gen_random_uuid()` 与 `now()` 默认值落库、会话时区 `Asia/Shanghai`、实际插入由数据库生成 UUIDv4 且 `created_by` 缺失被拒绝；以及主键 6、唯一 5、**外键 0、CHECK 0、触发器 0**。
 
 ### Redis 状态（全部带 TTL，不落库）
 
@@ -228,6 +245,7 @@ identity = json.load(urllib.request.urlopen(req))["user"]
 
 ```bash
 # 1. 准备本机 PostgreSQL / Redis（连接串写入 .env，参考 .env.example）
+#    PostgreSQL 需 13+（内置 gen_random_uuid()）；数据库时区设为 Asia/Shanghai
 cp .env.example .env
 
 # 2. 安装依赖并建表（开发期清空重建时用 drop schema + upgrade head）
@@ -251,10 +269,10 @@ uv run --env-file .env uvicorn app.asgi:app --host 127.0.0.1 --port 8000
 uv run ruff check app migrations scripts
 uv run ruff format --check app migrations scripts
 uv run --env-file .env alembic check
-uv run --env-file .env python scripts/smoke_test.py     # 107 项端到端冒烟，脚本自清库，可重复运行
+uv run --env-file .env python scripts/smoke_test.py     # 126 项端到端冒烟，脚本自清库，可重复运行
 ```
 
-冒烟测试覆盖：数据库约束分层落库、设置向导并发唯一、双账号隔离、应用层字段长度/格式校验、接入申请与审核、授权申请与审核、两条 SSO 路径、挑战码与票据一次性、撤销/停用即时生效、匿名限流、端点精简；以及**用户长期会话 TTL、滑动续期与 Cookie 同步、管理员会话独立、退出登录彻底销毁、外部认证层无会话/登出端点**。
+冒烟测试覆盖：**全表标准列（UUIDv4 主键、创建/更新主体与带时区时间、上海时区、验票 id 与库内主键一致）**、数据库约束分层落库、设置向导并发唯一、双账号隔离、应用层字段长度/格式校验、接入申请与审核、授权申请与审核、两条 SSO 路径、挑战码与票据一次性、撤销/停用即时生效、匿名限流、端点精简；以及**用户长期会话 TTL、滑动续期与 Cookie 同步、管理员会话独立、退出登录彻底销毁、外部认证层无会话/登出端点**。
 
 **上手顺序**：打开 `/admin` → 设置初始管理员 → 应用方在 `/apply` 提交接入 → 后台批准拿到 `client_id` → 用户 `/register` 注册并申请授权 → 后台批准 → 应用按第 3 节接入。
 

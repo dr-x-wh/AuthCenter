@@ -2,10 +2,12 @@
 
 from typing import Literal
 from urllib.parse import urlencode
+from uuid import UUID
 
 from fastapi import Request
 from fastapi.responses import RedirectResponse, Response
 
+from app.core.actors import SYSTEM_ACTOR_ID, parse_uuid
 from app.core.config import Settings
 from app.core.security import constant_time_compare
 from app.repositories.store import ClientRequestData, Store
@@ -35,7 +37,7 @@ class PortalFlow:
         rows = await self.store.user_grant_rows(actor.id)
         approved: list[dict[str, str]] = []
         requests: list[dict[str, str]] = []
-        blocked: set[int] = set()
+        blocked: set[UUID] = set()
         for grant, client in rows:
             if grant.status in {validation.Status.APPROVED, validation.Status.PENDING}:
                 blocked.add(client.id)
@@ -86,10 +88,12 @@ class PortalFlow:
             return await retry("表单已失效，请重新提交", 400)
         if error:
             return await retry(error)
-        user = await self.store.create_user(username, password, email, display_name)
+        # 自助注册时账号尚未存在，创建主体只能是系统保留主体；注册成功后
+        # 的审计流水改用新账号自身的 UUID。
+        user = await self.store.create_user(username, password, email, display_name, by=SYSTEM_ACTOR_ID)
         if user is None:
             return await retry("用户名已被注册")
-        await self.store.audit("user.registered", "user", actor=username, ip=client_ip(request))
+        await self.store.audit("user.registered", "user", by=user.id, actor=username, ip=client_ip(request))
         sid = await self.identity.start_session("user", user)
         response = RedirectResponse("/", status_code=303)
         self.identity.set_cookie(response, "user", sid)
@@ -119,7 +123,7 @@ class PortalFlow:
         )
         if account is None:
             return await retry(error)
-        await self.store.audit("user.login", "user", actor=username, ip=client_ip(request))
+        await self.store.audit("user.login", "user", by=account.id, actor=username, ip=client_ip(request))
         sid = await self.identity.start_session("user", account)
         response = RedirectResponse(continue_url, status_code=303)
         self.identity.set_cookie(response, "user", sid)
@@ -136,17 +140,14 @@ class PortalFlow:
             return RedirectResponse("/login", status_code=302)
         if not constant_time_compare(form.get("csrf", ""), actor.csrf):
             return html_response(views.render_message("请求无效", "表单校验失败，请刷新首页后重试。"), 403)
-        try:
-            client_pk = int(form.get("client_pk", "0"))
-        except ValueError:
-            client_pk = 0
-        client = await self.store.client_by_id(client_pk)
+        client_pk = parse_uuid(form.get("client_pk", ""))
+        client = await self.store.client_by_id(client_pk or SYSTEM_ACTOR_ID)
         if client is None or not client.enabled:
             return _back("/", "应用不存在或已停用")
         reason = form.get("reason", "").strip()
         if field_error := validation.length_error("reason", reason):
             return _back("/", field_error)
-        result = await self.store.request_grant(actor.id, client.id, reason)
+        result = await self.store.request_grant(actor.id, client.id, reason, by=actor.id)
         if result == validation.Result.INVALID_REFERENCE:
             return _back("/", "账号或应用不存在")
         notice = (
@@ -155,7 +156,7 @@ class PortalFlow:
             else "已有待审核或已通过的授权，无需重复申请"
         )
         await self.store.audit(
-            "grant.requested", "user", actor=actor.username, target=client.name, ip=client_ip(request)
+            "grant.requested", "user", by=actor.id, actor=actor.username, target=client.name, ip=client_ip(request)
         )
         return _back("/", notice)
 
@@ -217,8 +218,10 @@ class ApplyFlow:
             contact_email=contact_email,
             purpose=cleaned["purpose"],
         )
-        record = await self.store.create_client_request(data, ip)
-        await self.store.audit("client_request.submitted", "anonymous", target=record.public_id, ip=ip)
+        record = await self.store.create_client_request(data, ip, by=SYSTEM_ACTOR_ID)
+        await self.store.audit(
+            "client_request.submitted", "anonymous", by=SYSTEM_ACTOR_ID, target=record.public_id, ip=ip
+        )
         return html_response(views.render_apply_success(record.public_id, contact_email))
 
     async def status(self, request: Request) -> Response:
@@ -259,11 +262,9 @@ class AdminFlow:
         return actor
 
     @staticmethod
-    def _target_id(form: dict[str, str]) -> int:
-        try:
-            return int(form.get("id", "0"))
-        except ValueError:
-            return 0
+    def _target_id(form: dict[str, str]) -> UUID:
+        # 非法值退化为系统保留主体，全零 uuid 不会命中任何业务记录。
+        return parse_uuid(form.get("id", "")) or SYSTEM_ACTOR_ID
 
     async def entry(self, request: Request) -> Response:
         if await self.store.count_admins() == 0:
@@ -373,7 +374,7 @@ class AdminFlow:
             return await retry("表单已失效，请重新提交", 400)
         if error:
             return await retry(error)
-        admin = await self.store.create_initial_admin(username, password, display_name)
+        admin = await self.store.create_initial_admin(username, password, display_name, by=SYSTEM_ACTOR_ID)
         if admin is None:
             return html_response(
                 views.render_message(
@@ -381,7 +382,7 @@ class AdminFlow:
                 ),
                 403,
             )
-        await self.store.audit("admin.setup", "admin", actor=username, ip=client_ip(request))
+        await self.store.audit("admin.setup", "admin", by=admin.id, actor=username, ip=client_ip(request))
         sid = await self.identity.start_session("admin", admin)
         response = RedirectResponse("/admin", status_code=303)
         self.identity.set_cookie(response, "admin", sid)
@@ -413,7 +414,7 @@ class AdminFlow:
         )
         if account is None:
             return await retry(error)
-        await self.store.audit("admin.login", "admin", actor=username, ip=client_ip(request))
+        await self.store.audit("admin.login", "admin", by=account.id, actor=username, ip=client_ip(request))
         sid = await self.identity.start_session("admin", account)
         response = RedirectResponse("/admin", status_code=303)
         self.identity.set_cookie(response, "admin", sid)
@@ -435,25 +436,25 @@ class AdminFlow:
             return _back("/admin", field_error)
         if action in {"approve_client", "reject_client"}:
             result, client = await self.store.review_client_request(
-                target_id, action == "approve_client", note, actor.username
+                target_id, action == "approve_client", note, actor.username, by=actor.id
             )
             messages = {
                 validation.Result.OK: f"接入申请已通过，Client ID：{client.client_id}" if client else "接入申请已拒绝",
                 validation.Result.MISSING: "申请不存在",
                 validation.Result.NOT_PENDING: "该申请已审核，请勿重复操作",
             }
-            await self.store.audit("client_request.reviewed", "admin", actor=actor.username, target=action)
+            await self.store.audit("client_request.reviewed", "admin", by=actor.id, actor=actor.username, target=action)
             return _back("/admin", messages[result])
         if action in {"approve_grant", "reject_grant", "revoke_grant"}:
             decision = {"approve_grant": "approve", "reject_grant": "reject", "revoke_grant": "revoke"}[action]
-            result = await self.store.review_grant(target_id, decision, note, actor.username)
+            result = await self.store.review_grant(target_id, decision, note, actor.username, by=actor.id)
             messages = {
                 validation.Result.OK: "授权申请已处理",
                 validation.Result.MISSING: "授权记录不存在",
                 validation.Result.NOT_PENDING: "该申请已审核，请勿重复操作",
                 validation.Result.NOT_APPROVED: "只能撤销已通过的授权",
             }
-            await self.store.audit("grant.reviewed", "admin", actor=actor.username, target=action)
+            await self.store.audit("grant.reviewed", "admin", by=actor.id, actor=actor.username, target=action)
             return _back("/admin", messages[result])
         return _back("/admin", "未知操作")
 
@@ -466,8 +467,8 @@ class AdminFlow:
         kind = kinds.get(action)
         if kind is None:
             return _back("/admin", "未知操作")
-        changed = await self.store.flip_active(kind, self._target_id(form))
-        await self.store.audit("entity.toggled", "admin", actor=actor.username, target=kind)
+        changed = await self.store.flip_active(kind, self._target_id(form), by=actor.id)
+        await self.store.audit("entity.toggled", "admin", by=actor.id, actor=actor.username, target=kind)
         return _back("/admin", "状态已更新" if changed else "对象不存在")
 
     async def create_admin(self, request: Request, form: dict[str, str]) -> Response:
@@ -484,6 +485,6 @@ class AdminFlow:
         )
         if error:
             return _back("/admin", error)
-        created = await self.store.create_admin(username, password, display_name)
-        await self.store.audit("admin.created", "admin", actor=actor.username, target=username)
+        created = await self.store.create_admin(username, password, display_name, by=actor.id)
+        await self.store.audit("admin.created", "admin", by=actor.id, actor=actor.username, target=username)
         return _back("/admin", f"管理员 {username} 已创建" if created else "管理员用户名已存在")

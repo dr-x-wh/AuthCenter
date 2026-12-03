@@ -16,6 +16,8 @@ async def init_postgres(
         pool_recycle=1800,
         pool_pre_ping=True,
         hide_parameters=True,
+        # timestamptz 按上海时间呈现；不依赖数据库/角色的全局时区配置。
+        connect_args={"server_settings": {"timezone": "Asia/Shanghai"}},
     )
     try:
         async with timeout(10), engine.connect() as conn:

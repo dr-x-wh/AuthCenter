@@ -2,11 +2,16 @@
 
 数据库只保证主键 / 非空 / 默认值 / 唯一约束；原本由外键承担的引用完整性、
 状态枚举、字段格式与长度校验均在此层与 ``services/validation.py`` 完成。
+
+每个写操作都必须显式传入 ``by``（当前主体 UUID）：新建写 ``created_by``，
+更新写 ``updated_by``；``created_time`` 由数据库 ``now()`` 生成，
+``updated_time`` 由 SQLAlchemy ``onupdate`` 在应用层补齐，全程无触发器。
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
+from uuid import UUID
 
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
@@ -15,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.clock import utc_now
 from app.core.security import hash_password, new_labeled_token
 from app.models import Admin, AuditEvent, Client, ClientRequest, User, UserGrant
+from app.models.base import StandardColumnsMixin
 from app.services import validation
 
 _SETUP_LOCK_ID = 918_273_645
@@ -39,9 +45,19 @@ class Store:
     def __init__(self, db: AsyncSession) -> None:
         self.db = db
 
-    async def _commit_new(self, entity: object) -> bool:
-        """插入新记录；唯一约束冲突由数据库拦截，此处转成布尔结果。"""
+    def _new(self, entity: StandardColumnsMixin, by: UUID) -> None:
+        """新建记录统一写入创建主体；更新主体与时间留空直到首次更新。"""
+        entity.created_by = by
         self.db.add(entity)
+
+    @staticmethod
+    def _touch(entity: StandardColumnsMixin, by: UUID) -> None:
+        """更新记录时写入最后更新主体；时间由 ORM 的 onupdate 同步维护。"""
+        entity.updated_by = by
+
+    async def _commit_new(self, entity: StandardColumnsMixin, by: UUID) -> bool:
+        """插入新记录；唯一约束冲突由数据库拦截，此处转成布尔结果。"""
+        self._new(entity, by)
         try:
             await self.db.commit()
         except IntegrityError:
@@ -54,21 +70,23 @@ class Store:
         result = await self.db.execute(select(User).where(User.username == username))
         return result.scalar_one_or_none()
 
-    async def user_by_id(self, user_id: int) -> User | None:
+    async def user_by_id(self, user_id: UUID) -> User | None:
         return await self.db.get(User, user_id)
 
     async def list_users(self) -> Sequence[User]:
         result = await self.db.execute(select(User).order_by(User.id))
         return result.scalars().all()
 
-    async def create_user(self, username: str, password: str, email: str, display_name: str) -> User | None:
+    async def create_user(
+        self, username: str, password: str, email: str, display_name: str, *, by: UUID
+    ) -> User | None:
         user = User(
             username=username,
             password_hash=hash_password(password),
             email=email or None,
             display_name=display_name or None,
         )
-        return user if await self._commit_new(user) else None
+        return user if await self._commit_new(user, by) else None
 
     # ── 管理员 ────────────────────────────────────────────────────────────
     async def count_admins(self) -> int:
@@ -79,14 +97,14 @@ class Store:
         result = await self.db.execute(select(Admin).where(Admin.username == username))
         return result.scalar_one_or_none()
 
-    async def admin_by_id(self, admin_id: int) -> Admin | None:
+    async def admin_by_id(self, admin_id: UUID) -> Admin | None:
         return await self.db.get(Admin, admin_id)
 
     async def list_admins(self) -> Sequence[Admin]:
         result = await self.db.execute(select(Admin).order_by(Admin.id))
         return result.scalars().all()
 
-    async def create_initial_admin(self, username: str, password: str, display_name: str) -> Admin | None:
+    async def create_initial_admin(self, username: str, password: str, display_name: str, *, by: UUID) -> Admin | None:
         """事务级 advisory lock 保证并发下只产生一个初始管理员。"""
         await self.db.execute(text(f"SELECT pg_advisory_xact_lock({_SETUP_LOCK_ID})"))
         if await self.count_admins() > 0:
@@ -98,22 +116,22 @@ class Store:
             display_name=display_name or None,
             is_initial=True,
         )
-        return admin if await self._commit_new(admin) else None
+        return admin if await self._commit_new(admin, by) else None
 
-    async def create_admin(self, username: str, password: str, display_name: str) -> Admin | None:
+    async def create_admin(self, username: str, password: str, display_name: str, *, by: UUID) -> Admin | None:
         admin = Admin(
             username=username,
             password_hash=hash_password(password),
             display_name=display_name or None,
         )
-        return admin if await self._commit_new(admin) else None
+        return admin if await self._commit_new(admin, by) else None
 
     # ── 已接入应用 ────────────────────────────────────────────────────────
     async def client_by_client_id(self, client_id: str) -> Client | None:
         result = await self.db.execute(select(Client).where(Client.client_id == client_id))
         return result.scalar_one_or_none()
 
-    async def client_by_id(self, client_pk: int) -> Client | None:
+    async def client_by_id(self, client_pk: UUID) -> Client | None:
         return await self.db.get(Client, client_pk)
 
     async def list_clients(self, *, enabled_only: bool = False) -> Sequence[Client]:
@@ -124,7 +142,7 @@ class Store:
         return result.scalars().all()
 
     # ── 应用接入申请 ──────────────────────────────────────────────────────
-    async def create_client_request(self, data: ClientRequestData, ip: str) -> ClientRequest:
+    async def create_client_request(self, data: ClientRequestData, ip: str, *, by: UUID) -> ClientRequest:
         record = ClientRequest(
             public_id=new_labeled_token("REQ"),
             name=data.name,
@@ -136,7 +154,7 @@ class Store:
             purpose=data.purpose or None,
             submitted_ip=ip,
         )
-        self.db.add(record)
+        self._new(record, by)
         await self.db.commit()
         return record
 
@@ -149,7 +167,7 @@ class Store:
         return result.scalars().all()
 
     async def review_client_request(
-        self, request_id: int, approve: bool, note: str, reviewer: str
+        self, request_id: UUID, approve: bool, note: str, reviewer: str, *, by: UUID
     ) -> tuple[str, Client | None]:
         """审核接入申请；批准时在同一事务内生成接入应用。"""
         record = await self.db.get(ClientRequest, request_id)
@@ -158,6 +176,7 @@ class Store:
         if record.status != validation.Status.PENDING:
             return validation.Result.NOT_PENDING, None
         client: Client | None = None
+        self._touch(record, by)
         record.status = validation.Status.APPROVED if approve else validation.Status.REJECTED
         record.review_note = note or None
         record.reviewed_by = reviewer
@@ -173,25 +192,24 @@ class Store:
                 contact_name=record.contact_name,
                 contact_email=record.contact_email,
                 source_request=record.public_id,
-                created_by=reviewer,
             )
-            self.db.add(client)
+            self._new(client, by)
             record.client_id = client_id
         await self.db.commit()
         return validation.Result.OK, client
 
     # ── 用户应用授权（逻辑引用，无数据库外键） ────────────────────────────
-    async def grant(self, user_id: int, client_pk: int) -> UserGrant | None:
+    async def grant(self, user_id: UUID, client_pk: UUID) -> UserGrant | None:
         result = await self.db.execute(
             select(UserGrant).where(UserGrant.user_id == user_id, UserGrant.client_pk == client_pk),
         )
         return result.scalar_one_or_none()
 
-    async def is_approved(self, user_id: int, client_pk: int) -> bool:
+    async def is_approved(self, user_id: UUID, client_pk: UUID) -> bool:
         record = await self.grant(user_id, client_pk)
         return record is not None and record.status == validation.Status.APPROVED
 
-    async def user_grant_rows(self, user_id: int) -> list[tuple[UserGrant, Client]]:
+    async def user_grant_rows(self, user_id: UUID) -> list[tuple[UserGrant, Client]]:
         """显式 JOIN 天然过滤孤儿引用，替代外键的读取侧保证。"""
         stmt = (
             select(UserGrant, Client)
@@ -212,24 +230,26 @@ class Store:
         result = await self.db.execute(stmt)
         return list(result.all())
 
-    async def request_grant(self, user_id: int, client_pk: int, reason: str) -> str:
+    async def request_grant(self, user_id: UUID, client_pk: UUID, reason: str, *, by: UUID) -> str:
         """写入前校验两端引用存在，替代外键的写入侧保证。"""
         if await self.user_by_id(user_id) is None or await self.client_by_id(client_pk) is None:
             return validation.Result.INVALID_REFERENCE
         record = await self.grant(user_id, client_pk)
         if record is None:
-            self.db.add(
+            self._new(
                 UserGrant(
                     user_id=user_id,
                     client_pk=client_pk,
                     status=validation.Status.PENDING,
                     reason=reason or None,
                 ),
+                by,
             )
             await self.db.commit()
             return validation.Result.OK
         if record.status in {validation.Status.PENDING, validation.Status.APPROVED}:
             return validation.Result.EXISTS
+        self._touch(record, by)
         record.status = validation.Status.PENDING
         record.reason = reason or None
         record.review_note = None
@@ -237,7 +257,7 @@ class Store:
         await self.db.commit()
         return validation.Result.OK
 
-    async def review_grant(self, grant_id: int, action: str, note: str, reviewer: str) -> str:
+    async def review_grant(self, grant_id: UUID, action: str, note: str, reviewer: str, *, by: UUID) -> str:
         record = await self.db.get(UserGrant, grant_id)
         if record is None:
             return validation.Result.MISSING
@@ -249,6 +269,7 @@ class Store:
             if record.status != validation.Status.PENDING:
                 return validation.Result.NOT_PENDING
             record.status = validation.Status.APPROVED if action == "approve" else validation.Status.REJECTED
+        self._touch(record, by)
         record.review_note = note or None
         record.reviewed_by = reviewer
         record.reviewed_at = utc_now()
@@ -256,7 +277,7 @@ class Store:
         return validation.Result.OK
 
     # ── 状态切换与登录时间 ────────────────────────────────────────────────
-    async def flip_active(self, kind: Literal["client", "user"], entity_id: int) -> bool:
+    async def flip_active(self, kind: Literal["client", "user"], entity_id: UUID, *, by: UUID) -> bool:
         """翻转启用状态：应用用 enabled，用户用 is_active。"""
         if kind == "client":
             record = await self.db.get(Client, entity_id)
@@ -268,10 +289,12 @@ class Store:
             if record is None:
                 return False
             record.is_active = not record.is_active
+        self._touch(record, by)
         await self.db.commit()
         return True
 
-    async def touch_login(self, account: User | Admin) -> None:
+    async def touch_login(self, account: User | Admin, *, by: UUID) -> None:
+        self._touch(account, by)
         account.last_login_at = utc_now()
         await self.db.commit()
 
@@ -281,6 +304,7 @@ class Store:
         event_type: str,
         actor_type: str,
         *,
+        by: UUID,
         actor: str | None = None,
         target: str | None = None,
         ip: str | None = None,
@@ -289,7 +313,7 @@ class Store:
         if actor_type not in validation.ACTOR_TYPES:
             msg = f"非法 actor_type：{actor_type}"
             raise ValueError(msg)
-        self.db.add(
+        self._new(
             AuditEvent(
                 event_type=event_type,
                 actor_type=actor_type,
@@ -297,5 +321,6 @@ class Store:
                 target=target,
                 client_ip=ip,
             ),
+            by,
         )
         await self.db.commit()

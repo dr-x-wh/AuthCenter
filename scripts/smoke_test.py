@@ -2,8 +2,9 @@
 # ruff: noqa: T201, S105, S310, PLR2004, PLR0915, ANN001, ARG002
 """AuthCenter 端到端冒烟测试（纯标准库 + 项目既有依赖，无需 pytest/httpx）。
 
-覆盖：数据库约束分层（主键/非空/默认值/唯一落库、无外键/触发器/CHECK）、
-首次设置向导并发唯一、用户/管理员完全隔离、应用层字段校验、
+覆盖：全表标准列（uuid 主键由数据库生成 UUIDv4、创建/更新主体与时间、
+时区 Asia/Shanghai）、数据库约束分层（主键/非空/默认值/唯一落库、
+无外键/触发器/CHECK）、首次设置向导并发唯一、用户/管理员完全隔离、应用层字段校验、
 应用接入申请与审核、用户授权申请与审核、自定义统一登录协议两条登录路径、
 挑战码与登录票据一次性、验票取身份、授权撤销即时生效、匿名限流、端点精简。
 
@@ -22,6 +23,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.cookiejar import CookieJar
 from pathlib import Path
 from threading import Thread
@@ -69,14 +71,25 @@ _UNIQUE_CONSTRAINTS = {
 }
 _DEFAULT_COLUMNS = {
     ("auth_users", "is_active"),
-    ("auth_users", "created_at"),
+    ("auth_users", "created_time"),
     ("auth_admins", "is_initial"),
     ("auth_clients", "enabled"),
     ("auth_clients", "redirect_uris"),
     ("auth_client_requests", "status"),
     ("auth_user_grants", "status"),
-    ("auth_audit_events", "created_at"),
+    ("auth_audit_events", "created_time"),
 }
+
+# 6 张表统一标准列：(数据类型, 是否可空, 数据库默认值关键字)
+_STANDARD_COLUMNS = {
+    "id": ("uuid", "NO", "gen_random_uuid"),
+    "created_by": ("uuid", "NO", None),
+    "created_time": ("timestamp with time zone", "NO", "now()"),
+    "updated_by": ("uuid", "YES", None),
+    "updated_time": ("timestamp with time zone", "YES", None),
+}
+_SYSTEM_ACTOR = uuid.UUID("00000000-0000-0000-0000-000000000000")
+_UUID_TEXT = r"[0-9a-fA-F-]{36}"
 
 
 def _pg_url() -> str:
@@ -150,8 +163,84 @@ async def _check_schema() -> None:
         "JOIN pg_namespace n ON n.oid = t.relnamespace "
         "WHERE n.nspname = 'public' AND NOT g.tgisinternal"
     )
-    check("数据库无触发器（updated_at 由应用层维护）", triggers == 0, f"count={triggers}")
+    check("数据库无触发器（updated_time 由应用层维护）", triggers == 0, f"count={triggers}")
 
+    # ── 全表标准列：类型、可空性、数据库默认值与上海时区 ──────────────────
+    columns = {
+        (row["table_name"], row["column_name"]): row
+        for row in await conn.fetch(
+            "SELECT table_name, column_name, data_type, is_nullable, column_default "
+            "FROM information_schema.columns WHERE table_schema = 'public' AND table_name LIKE 'auth_%'"
+        )
+    }
+    missing = [f"{table}.{name}" for table in _TABLES for name in _STANDARD_COLUMNS if (table, name) not in columns]
+    check("6 张表均具备 5 个标准列", not missing, str(missing))
+    mismatched = [
+        f"{table}.{name}"
+        for table in _TABLES
+        for name, (data_type, nullable, _) in _STANDARD_COLUMNS.items()
+        if (columns[(table, name)]["data_type"], columns[(table, name)]["is_nullable"]) != (data_type, nullable)
+    ]
+    check("标准列类型与可空性全部正确", not mismatched, str(mismatched))
+    id_defaults = [str(columns[(table, "id")]["column_default"] or "") for table in _TABLES]
+    check("id 默认值由数据库生成 UUIDv4", all("gen_random_uuid" in value for value in id_defaults), str(id_defaults))
+    time_defaults = [str(columns[(table, "created_time")]["column_default"] or "") for table in _TABLES]
+    check("created_time 默认数据库当前时间", all("now()" in value for value in time_defaults), str(time_defaults))
+    no_default = [
+        f"{table}.{name}"
+        for table in _TABLES
+        for name in ("created_by", "updated_by", "updated_time")
+        if columns[(table, name)]["column_default"] is not None
+    ]
+    check("created_by / updated_* 无数据库默认值", not no_default, str(no_default))
+    check("会话时区为 Asia/Shanghai", await conn.fetchval("SHOW timezone") == "Asia/Shanghai")
+    check("时间按上海 +08 呈现", await conn.fetchval("SELECT EXTRACT(TIMEZONE FROM now())") == 28800)
+
+    # 实际写入：uuid 主键确实由数据库生成、created_by 的 NOT NULL 确实落库生效。
+    generated = await conn.fetchval(
+        "INSERT INTO auth_users (username, password_hash, created_by) "
+        "VALUES ('__schema_probe__', 'x', $1::uuid) RETURNING id",
+        _SYSTEM_ACTOR,
+    )
+    check("数据库生成 UUIDv4 主键", isinstance(generated, uuid.UUID) and generated.version == 4, str(generated))
+    rejected = False
+    try:
+        await conn.execute("INSERT INTO auth_users (username, password_hash) VALUES ('__no_creator__', 'x')")
+    except asyncpg.NotNullViolationError:
+        rejected = True
+    check("created_by 缺失被数据库拒绝", rejected)
+    await conn.execute("DELETE FROM auth_users WHERE username IN ('__schema_probe__', '__no_creator__')")
+
+    await conn.close()
+
+
+async def _check_column_values(verified_id: str) -> None:
+    """业务流程跑完后校验标准列的实际取值，确认主体与时间写入链路贯通。"""
+    conn = await asyncpg.connect(_pg_url())
+    user_id = await conn.fetchval("SELECT id FROM auth_users WHERE username = $1", USER_NAME)
+    admin_id = await conn.fetchval("SELECT id FROM auth_admins WHERE username = $1", ADMIN_NAME)
+    user_row = await conn.fetchrow("SELECT * FROM auth_users WHERE username = $1", USER_NAME)
+    check("用户主键为数据库生成的 UUIDv4", isinstance(user_id, uuid.UUID) and user_id.version == 4, str(user_id))
+    check("验票返回的身份 id 与数据库主键一致", verified_id == str(user_id), f"{verified_id} vs {user_id}")
+    check("自助注册的 created_by 为系统保留主体", user_row["created_by"] == _SYSTEM_ACTOR, str(user_row["created_by"]))
+    check("created_time 为带时区时间", user_row["created_time"].tzinfo is not None, str(user_row["created_time"]))
+
+    grant = await conn.fetchrow("SELECT * FROM auth_user_grants WHERE user_id = $1", user_id)
+    check("授权申请的 created_by 为申请人", grant["created_by"] == user_id, str(grant["created_by"]))
+    check("审核后的 updated_by 为管理员", grant["updated_by"] == admin_id, str(grant["updated_by"]))
+    check("审核后的 updated_time 由应用层补齐", grant["updated_time"] is not None, str(grant["updated_time"]))
+
+    audit = await conn.fetchrow("SELECT * FROM auth_audit_events LIMIT 1")
+    check(
+        "审计流水只追加，updated_* 恒为 NULL",
+        audit["updated_by"] is None and audit["updated_time"] is None,
+        f"{audit['updated_by']} / {audit['updated_time']}",
+    )
+    check(
+        "审计流水 created_by 为合法主体 UUID",
+        isinstance(audit["created_by"], uuid.UUID) and audit["created_by"] in {user_id, admin_id, _SYSTEM_ACTOR},
+        str(audit["created_by"]),
+    )
     await conn.close()
 
 
@@ -259,7 +348,7 @@ def form_lt(client: Client, path: str) -> str:
 def form_id(page: str, action: str) -> str:
     for form in re.findall(r'<form[^>]*action="/admin/review"[^>]*>(.*?)</form>', page, re.DOTALL):
         if f'name="action" value="{action}"' in form:
-            match = re.search(r'name="id" value="(\d+)"', form)
+            match = re.search(rf'name="id" value="({_UUID_TEXT})"', form)
             if match:
                 return match.group(1)
     return ""
@@ -530,7 +619,7 @@ def main() -> None:
     )
     check("拒绝结果可查询且含备注", "已拒绝" in rejected_status.text and "资料不全" in rejected_status.text)
     home = user.call(f"{BASE}/")
-    client_pk_match = re.search(r'name="client_pk" value="(\d+)"', home.text)
+    client_pk_match = re.search(rf'name="client_pk" value="({_UUID_TEXT})"', home.text)
     check("已接入应用出现在用户可申请列表", client_pk_match is not None and client_id in home.text)
 
     # ── 6. 未授权时阻断 + 用户申请授权 ───────────────────────────────────
@@ -627,6 +716,15 @@ def main() -> None:
         "身份包含显示名与邮箱",
         identity.get("display_name") == "爱丽丝" and identity.get("email") == "alice@example.com",
     )
+    try:
+        identity_uuid = uuid.UUID(str(identity.get("id", "")))
+    except ValueError:
+        identity_uuid = None
+    check(
+        "身份 id 为 UUIDv4 字符串",
+        identity_uuid is not None and identity_uuid.version == 4,
+        str(identity.get("id")),
+    )
     replay = verify(replay_ticket, client_id, replay_proof)
     check("登录票据一次性", replay.status == 400 and replay.json()["error"] == "ticket_invalid")
     invalid = verify("not-a-ticket", client_id, replay_proof)
@@ -677,7 +775,7 @@ def main() -> None:
     toggle_id = ""
     for form in re.findall(r'<form[^>]*action="/admin/toggle"[^>]*>(.*?)</form>', page.text, re.DOTALL):
         if 'name="action" value="toggle_client"' in form:
-            match = re.search(r'name="id" value="(\d+)"', form)
+            match = re.search(rf'name="id" value="({_UUID_TEXT})"', form)
             if match:
                 toggle_id = match.group(1)
                 break
@@ -761,6 +859,7 @@ def main() -> None:
     )
     check("退出后应用跳转要求重新登录", user.call(make_authorize(client_id)[0]).header("Location").startswith("/login"))
 
+    asyncio.run(_check_column_values(str(identity.get("id", ""))))
     print(f"\n=== {CHECKS - len(FAILED)}/{CHECKS} 通过 ===")
     if FAILED:
         for name, detail in FAILED:

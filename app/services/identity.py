@@ -1,10 +1,12 @@
 """账号认证与会话绑定：用户与管理员使用独立表、独立入口、独立 Cookie。"""
 
 from dataclasses import dataclass
+from uuid import UUID
 
 from fastapi import Request
 from fastapi.responses import Response
 
+from app.core.actors import SYSTEM_ACTOR_ID, parse_uuid
 from app.core.config import Settings
 from app.core.security import new_opaque_token, verify_password
 from app.models import Admin, User
@@ -16,7 +18,7 @@ from app.services.sessions import AccountKind, SessionStore
 class Actor:
     """当前请求的已认证主体。"""
 
-    id: int
+    id: UUID
     username: str
     display_name: str | None
     csrf: str
@@ -71,7 +73,7 @@ class IdentityService:
             return await self.store.user_by_username(username)
         return await self.store.admin_by_username(username)
 
-    async def _account_by_id(self, kind: AccountKind, account_id: int) -> User | Admin | None:
+    async def _account_by_id(self, kind: AccountKind, account_id: UUID) -> User | Admin | None:
         if kind == "user":
             return await self.store.user_by_id(account_id)
         return await self.store.admin_by_id(account_id)
@@ -87,14 +89,15 @@ class IdentityService:
         account = await self._account_by_name(kind, username)
         if account is None or not account.is_active or not verify_password(password, account.password_hash):
             await self.sessions.record_login_failure(kind, username)
-            await self.store.audit("login.failed", kind, actor=username[:150], ip=ip)
+            await self.store.audit("login.failed", kind, by=SYSTEM_ACTOR_ID, actor=username[:150], ip=ip)
             return None, "用户名或密码错误"
         await self.sessions.clear_login_failures(kind, username)
-        await self.store.touch_login(account)
+        await self.store.touch_login(account, by=account.id)
         return account, ""
 
     async def start_session(self, kind: AccountKind, account: User | Admin) -> str:
-        payload = {"account_id": account.id, "username": account.username, "csrf": new_opaque_token()}
+        # Redis 只存 JSON：UUID 必须转为字符串，读取时用 parse_uuid 还原。
+        payload = {"account_id": str(account.id), "username": account.username, "csrf": new_opaque_token()}
         return await self.sessions.create_session(kind, payload)
 
     async def current(self, kind: AccountKind, request: Request) -> Actor | None:
@@ -102,9 +105,8 @@ class IdentityService:
         data = await self.sessions.get_session(kind, sid)
         if data is None:
             return None
-        try:
-            account_id = int(data["account_id"])
-        except (KeyError, TypeError, ValueError):
+        account_id = parse_uuid(str(data.get("account_id", "")))
+        if account_id is None:
             return None
         account = await self._account_by_id(kind, account_id)
         if account is None or not account.is_active or account.username != data.get("username"):

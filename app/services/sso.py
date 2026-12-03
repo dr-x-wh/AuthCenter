@@ -10,6 +10,7 @@ from urllib.parse import urlencode, urlsplit
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
+from app.core.actors import SYSTEM_ACTOR_ID, parse_uuid
 from app.core.config import Settings
 from app.core.security import challenge_from_proof, constant_time_compare
 from app.repositories.store import Store
@@ -79,9 +80,9 @@ class SsoService:
 
         ticket = await self.sessions.store_ticket(
             {
-                "user_id": actor.id,
+                "user_id": str(actor.id),
                 "client_id": client.client_id,
-                "client_pk": client.id,
+                "client_pk": str(client.id),
                 "redirect_uri": redirect_uri,
                 "challenge": challenge,
             },
@@ -89,6 +90,7 @@ class SsoService:
         await self.store.audit(
             "ticket.issued",
             "client",
+            by=actor.id,
             actor=actor.username,
             target=client.client_id,
             ip=client_ip(request),
@@ -115,7 +117,7 @@ class SsoService:
         payload = await self.sessions.consume_ticket(ticket)
         if payload is None:
             return _error("ticket_invalid", "登录票据无效、过期或已使用")
-        if payload.get("client_id") != client_id or payload.get("client_pk") != client.id:
+        if payload.get("client_id") != client_id or payload.get("client_pk") != str(client.id):
             return _error("ticket_client_mismatch", "登录票据不属于该应用")
         if payload.get("redirect_uri") != redirect_uri:
             return _error("redirect_uri_mismatch", "回调地址与签票时不一致")
@@ -124,17 +126,18 @@ class SsoService:
             str(payload.get("challenge", "")),
         ):
             return _error("proof_mismatch", "挑战码校验失败")
-        user = await self.store.user_by_id(int(payload["user_id"]))
+        user_id = parse_uuid(str(payload.get("user_id", ""))) or SYSTEM_ACTOR_ID
+        user = await self.store.user_by_id(user_id)
         if user is None or not user.is_active:
             return _error("account_unavailable", "用户不存在或已停用")
         if not await self.store.is_approved(user.id, client.id):
             return _error("grant_revoked", "用户对该应用的授权已撤销或未批准")
 
-        await self.store.audit("ticket.verified", "client", actor=client.client_id, target=user.username)
+        await self.store.audit("ticket.verified", "client", by=user.id, actor=client.client_id, target=user.username)
         return JSONResponse(
             {
                 "user": {
-                    "id": user.id,
+                    "id": str(user.id),
                     "username": user.username,
                     "display_name": user.display_name,
                     "email": user.email,
